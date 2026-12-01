@@ -8,8 +8,9 @@ import json
 import os
 import time
 import weakref
+from collections import Counter
 from collections.abc import AsyncIterable, Iterator
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Any, Literal, NewType
 from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
 
@@ -39,8 +40,6 @@ NUM_CHANNELS: Literal[1] = 1
 _PCM16_BYTES: int = 2
 # Qwen rejects manual-mode audio once the uncommitted buffer reaches 30 seconds.
 _MANUAL_AUDIO_LIMIT_S: float = 30.0
-# Speech-start arrives after the onset frames have already passed through push_audio.
-_MANUAL_PREROLL_S: float = 0.3
 # Qwen returns an error when commit is sent with an empty or near-empty buffer.
 _MIN_COMMIT_AUDIO_S: float = 0.1
 _MANUAL_IMAGE_LIMIT: int = 30
@@ -65,6 +64,20 @@ def _trim_pcm_front(buf: bytearray, max_bytes: int) -> None:
 def _iter_pcm_chunks(pcm: bytes, chunk_bytes: int) -> Iterator[bytes]:
     for offset in range(0, len(pcm), chunk_bytes):
         yield pcm[offset : offset + chunk_bytes]
+
+
+def _audio_append_event(pcm: bytes) -> dict[str, Any]:
+    return {
+        "type": "input_audio_buffer.append",
+        "audio": base64.b64encode(pcm).decode("ascii"),
+    }
+
+
+def _image_append_event(image: bytes) -> dict[str, Any]:
+    return {
+        "type": "input_image_buffer.append",
+        "image": base64.b64encode(image).decode("ascii"),
+    }
 
 
 DEFAULT_BASE_URL: str = "wss://dashscope.aliyuncs.com/api-ws/v1/realtime"
@@ -430,6 +443,43 @@ class _PendingResponseCreate:
     """Set when Qwen rejects an attempt because a user turn is still active."""
 
 
+@dataclass
+class _ManualAudioBuffer:
+    pcm: bytearray = field(default_factory=bytearray)
+    images: list[bytes] = field(default_factory=list)
+    sent_bytes: int = 0
+    replay: bool = False
+    append_failed: bool = False
+    discarded: bool = False
+    committed: bool = False
+
+
+@dataclass(frozen=True)
+class _AudioPreview:
+    buffer: _ManualAudioBuffer
+    pcm: bytes
+
+
+@dataclass(frozen=True)
+class _AudioClear:
+    buffer: _ManualAudioBuffer | None
+
+
+@dataclass(frozen=True)
+class _AudioCommit:
+    buffer: _ManualAudioBuffer
+
+
+@dataclass
+class _AudioAck:
+    command: str
+    expected: str
+    event_id: str
+    future: asyncio.Future[dict[str, Any] | None]
+    item_id: str | None = None
+    item_events: list[dict[str, Any]] = field(default_factory=list)
+
+
 class _RealtimeFamily:
     """Protocol differences between Qwen Audio and Qwen-Omni Realtime."""
 
@@ -775,22 +825,21 @@ class RealtimeSession(
         )
         self._tools: llm.ToolContext = llm.ToolContext.empty()
         self._chat_ctx: llm.ChatContext = llm.ChatContext.empty()
+        self._pending_ctx_deletes: Counter[str] = Counter()
         self._instructions: str | None = None
-        self._msg_ch: utils.aio.Chan[dict[str, Any]] = utils.aio.Chan()
+        self._msg_ch: utils.aio.Chan[
+            dict[str, Any] | _AudioPreview | _AudioClear | _AudioCommit
+        ] = utils.aio.Chan()
         self._input_resampler: rtc.AudioResampler | None = None
         self._audio_stream = self._new_input_audio_stream()
-        self._manual_pre_roll = bytearray()
-        """Recent PCM kept until a VAD speech start copies it into the ring."""
-        self._manual_ring = bytearray()
-        """Uncommitted manual-mode PCM. Nothing here has been sent to Qwen."""
-        self._manual_speech_open = False
-        """Whether VAD currently considers the user to be speaking."""
-        self._manual_speech_started = False
-        """Whether this uncommitted turn has received a VAD speech start."""
-        self._server_audio_uncommitted = False
-        """Whether Qwen's input buffer holds audio appended since the last commit."""
-        self._pending_images: list[bytes] = []
-        """JPEG frames held until the next manual-mode commit."""
+        self._manual_capture = _ManualAudioBuffer()
+        self._remote_manual_audio: _ManualAudioBuffer | None = None
+        """Local buffer whose preview belongs to the current WebSocket."""
+        self._active_audio_commit: _AudioCommit | None = None
+        """Retain the snapshot across a reconnect until the provider acknowledges it."""
+        self._pending_audio_commits = 0
+        self._audio_ack: _AudioAck | None = None
+        self._discarded_audio_items: set[str] = set()
         self._current_generation: _ResponseGeneration | None = None
         self._cancelled_response_ids: set[str] = set()
         self._estimated_cost_cny: float = 0.0
@@ -901,9 +950,12 @@ class RealtimeSession(
                 self._opts.model,
                 None if self._turn_detection_disabled else turn_detection,
             )
+            if self._manual_mode():
+                self.clear_audio()
+            elif resolved_turn_detection is None and not self._closing:
+                self._msg_ch.send_nowait(_AudioClear(None))
             self._opts.turn_detection = resolved_turn_detection
             changes["turn_detection"] = copy.deepcopy(resolved_turn_detection)
-            self._reset_manual_capture()
             self._audio_stream = self._new_input_audio_stream()
         if is_given(tool_choice):
             self._opts.tool_choice = tool_choice
@@ -984,21 +1036,24 @@ class RealtimeSession(
         )
         diff = llm.utils.compute_chat_ctx_diff(self._chat_ctx, new_ctx)
 
-        for item_id in diff.to_remove:
+        # LiveKit represents replacements as (previous_item_id, item_id) pairs.
+        # Remove the old versions before creating any successors that refer to them.
+        for item_id in (*diff.to_remove, *(item_id for _, item_id in diff.to_update)):
+            self._pending_ctx_deletes[item_id] += 1
             self.send_event({"type": "conversation.item.delete", "item_id": item_id})
 
-        for previous_item_id, item_id in (*diff.to_create, *diff.to_update):
-            if item_id in diff.to_update:
-                self.send_event(
-                    {"type": "conversation.item.delete", "item_id": item_id}
-                )
-            item = new_ctx.get_by_id(item_id)
-            if item is None or not _is_replayable_item(item):
+        predecessors = {
+            item_id: previous_item_id
+            for previous_item_id, item_id in (*diff.to_create, *diff.to_update)
+        }
+        for item in new_ctx.items:
+            if item.id not in predecessors or not _is_replayable_item(item):
                 continue
             event: dict[str, Any] = {
                 "type": "conversation.item.create",
                 "item": _livekit_item_to_qwen_item(item),
             }
+            previous_item_id = predecessors[item.id]
             if previous_item_id is not None:
                 event["previous_item_id"] = previous_item_id
             self.send_event(event)
@@ -1023,35 +1078,6 @@ class RealtimeSession(
             previous_item_id = item.id
         return events
 
-    def mark_speech_started(self) -> None:
-        """Begin a manual-mode capture after the VAD reports speech start.
-
-        LiveKit does not deliver Silero's ``START_OF_SPEECH`` to the realtime
-        session, so the application forwards that event here. The short pre-roll
-        is copied into the local ring. Audio stays local until
-        :meth:`commit_audio`.
-
-        Calls are ignored when Qwen's own turn detection is enabled.
-        """
-        if not self._manual_mode():
-            return
-        self._manual_speech_open = True
-        self._manual_speech_started = True
-        if self._manual_pre_roll:
-            self._append_manual_ring(self._manual_pre_roll)
-            self._manual_pre_roll.clear()
-
-    def mark_speech_stopped(self) -> None:
-        """Stop adding audio after the VAD reports speech end.
-
-        Audio already in the ring is kept for :meth:`commit_audio`. A later
-        speech start in the same turn appends to that ring. Calls are ignored
-        when Qwen's own turn detection is enabled.
-        """
-        if not self._manual_mode():
-            return
-        self._manual_speech_open = False
-
     def push_audio(self, frame: rtc.AudioFrame) -> None:
         """Append an audio frame to Qwen's input buffer.
 
@@ -1060,17 +1086,14 @@ class RealtimeSession(
                 rate. It is resampled to 16 kHz mono PCM16 and packetized into
                 approximately 100 ms chunks before Base64 encoding.
 
-        In manual mode the frame is not sent. It enters the local ring only
-        after :meth:`mark_speech_started`, and only the most recent 30 seconds
-        are kept. Before speech start, a 300 ms pre-roll is retained locally.
+        Manual mode streams a preview and keeps a local copy of the most recent
+        30 seconds. If a frame would exceed that window, discard the remote
+        preview and retain subsequent frames locally until commit.
         """
         for resampled in self._resample_audio(frame):
             pcm = resampled.data.tobytes()
             if self._manual_mode():
-                if self._manual_speech_open:
-                    self._append_manual_ring(pcm)
-                else:
-                    self._append_manual_preroll(pcm)
+                self._push_manual_audio(pcm)
                 continue
             for chunk in self._audio_stream.write(pcm):
                 self._emit_input_audio(chunk.data.tobytes())
@@ -1087,18 +1110,14 @@ class RealtimeSession(
         self._realtime_model._family.push_video(self, frame)
 
     def commit_audio(self) -> None:
-        """Flush and commit buffered audio in manual push-to-talk mode.
+        """Flush and commit buffered audio in manual mode.
 
         This event is ignored by Qwen when ``server_vad`` or ``smart_turn`` is
         active. Call :meth:`generate_reply` after committing in manual mode.
 
-        Manual mode uploads the local ring, at most 30 seconds, and then
-        commits it. Held Qwen-Omni images are sent after that audio and before
-        the commit. Audio shorter than 100 ms is dropped instead of committed.
-
-        Raises:
-            llm.RealtimeError: Manual mode was committed before any VAD speech
-                start was reported via :meth:`mark_speech_started`.
+        Manual mode commits a complete remote preview or replays the local
+        snapshot of up to 30 seconds. Held Qwen-Omni images are sent after the
+        audio and before the commit. Audio shorter than 100 ms is discarded.
         """
         if not self._manual_mode():
             for chunk in self._audio_stream.flush():
@@ -1106,43 +1125,35 @@ class RealtimeSession(
             self.send_event({"type": "input_audio_buffer.commit"})
             return
 
-        if not self._manual_speech_started:
-            raise llm.RealtimeError(
-                "manual mode requires a VAD speech start before committing audio"
-            )
-
-        pcm = bytes(self._manual_ring)
-        images = list(self._pending_images)
-        self._reset_manual_capture()
-        if len(pcm) < _pcm_bytes(_MIN_COMMIT_AUDIO_S):
+        if self._closing:
             return
-
-        chunk_bytes = (INPUT_SAMPLE_RATE // 10) * _PCM16_BYTES
-        self._server_audio_uncommitted = True
-        try:
-            for chunk in _iter_pcm_chunks(pcm, chunk_bytes):
-                self._emit_input_audio(chunk)
-            for image in images:
-                self._emit_input_image(image)
-            self.send_event({"type": "input_audio_buffer.commit"})
-        finally:
-            self._server_audio_uncommitted = False
+        if len(self._manual_capture.pcm) < _pcm_bytes(_MIN_COMMIT_AUDIO_S):
+            self.clear_audio()
+            return
+        capture = self._manual_capture
+        self._manual_capture = _ManualAudioBuffer()
+        self._audio_stream = self._new_input_audio_stream()
+        self._pending_audio_commits += 1
+        self._refresh_response_create_ready()
+        self._msg_ch.send_nowait(_AudioCommit(capture))
 
     def clear_audio(self) -> None:
         """Discard locally and remotely buffered, uncommitted manual-mode audio."""
-        server_has_audio = self._server_audio_uncommitted
-        manual = self._manual_mode()
-        self._reset_manual_capture()
         self._audio_stream = self._new_input_audio_stream()
-        if manual and not server_has_audio:
+        if self._manual_mode():
+            capture = self._manual_capture
+            self._manual_capture = _ManualAudioBuffer()
+            capture.discarded = True
+            if not self._closing and capture.pcm:
+                self._msg_ch.send_nowait(_AudioClear(capture))
             return
-        self._server_audio_uncommitted = False
         self.send_event({"type": "input_audio_buffer.clear"})
 
     def _refresh_response_create_ready(self) -> None:
         """Update the response.create gate from Qwen's server-side turn state."""
         can_create = (
             not self._closing
+            and self._pending_audio_commits == 0
             and not self._input_speaking
             and not self._turn_active
             and self._current_generation is None
@@ -1413,6 +1424,8 @@ class RealtimeSession(
         if self._closing:
             return
         self._closing = True
+        if self._audio_ack is not None and not self._audio_ack.future.done():
+            self._audio_ack.future.set_result(None)
         self._response_create_ready.set()
         self._close_generation("session closed")
         self._fail_pending_generations("realtime session closed")
@@ -1437,43 +1450,34 @@ class RealtimeSession(
             samples_per_channel=INPUT_SAMPLE_RATE // 10,
         )
 
-    def _append_manual_preroll(self, pcm: bytes) -> None:
-        self._manual_pre_roll.extend(pcm)
-        _trim_pcm_front(self._manual_pre_roll, _pcm_bytes(_MANUAL_PREROLL_S))
-
-    def _append_manual_ring(self, pcm: bytes | bytearray) -> None:
-        self._manual_ring.extend(pcm)
-        _trim_pcm_front(self._manual_ring, _pcm_bytes(_MANUAL_AUDIO_LIMIT_S))
-
-    def _reset_manual_capture(self) -> None:
-        self._manual_pre_roll.clear()
-        self._manual_ring.clear()
-        self._manual_speech_open = False
-        self._manual_speech_started = False
-        self._pending_images.clear()
+    def _push_manual_audio(self, pcm: bytes) -> None:
+        if self._closing:
+            return
+        capture = self._manual_capture
+        capture.pcm.extend(pcm)
+        limit = _pcm_bytes(_MANUAL_AUDIO_LIMIT_S)
+        if len(capture.pcm) > limit:
+            _trim_pcm_front(capture.pcm, limit)
+            if not capture.replay:
+                capture.replay = True
+                self._msg_ch.send_nowait(_AudioClear(capture))
+        if not capture.replay:
+            for chunk in self._audio_stream.write(pcm):
+                self._msg_ch.send_nowait(_AudioPreview(capture, chunk.data.tobytes()))
 
     def _hold_manual_image(self, image: bytes) -> None:
-        self._pending_images.append(image)
-        extra = len(self._pending_images) - _MANUAL_IMAGE_LIMIT
+        images = self._manual_capture.images
+        images.append(image)
+        extra = len(images) - _MANUAL_IMAGE_LIMIT
         if extra > 0:
-            del self._pending_images[:extra]
+            del images[:extra]
 
     def _emit_input_audio(self, pcm: bytes) -> None:
         self._audio_appended = True
-        self.send_event(
-            {
-                "type": "input_audio_buffer.append",
-                "audio": base64.b64encode(pcm).decode("ascii"),
-            }
-        )
+        self.send_event(_audio_append_event(pcm))
 
     def _emit_input_image(self, image: bytes) -> None:
-        self.send_event(
-            {
-                "type": "input_image_buffer.append",
-                "image": base64.b64encode(image).decode("ascii"),
-            }
-        )
+        self.send_event(_image_append_event(image))
 
     def _resample_audio(self, frame: rtc.AudioFrame) -> Iterator[rtc.AudioFrame]:
         if (
@@ -1607,6 +1611,130 @@ class RealtimeSession(
         event.setdefault("event_id", utils.shortuuid("event_"))
         self.emit("aliyun_client_event_queued", event)
         await self._send_ws_event(ws, event)
+        if _DEBUG:
+            redacted = dict(event)
+            if redacted.get("type") == "input_audio_buffer.append":
+                redacted["audio"] = "..."
+            logger.debug("Qwen realtime client event", extra={"event": redacted})
+
+    async def _send_audio_control(
+        self,
+        ws: aiohttp.ClientWebSocketResponse,
+        command: str,
+        expected: str,
+        *,
+        item_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        event_id = utils.shortuuid("event_")
+        ack = _AudioAck(
+            command, expected, event_id, asyncio.get_running_loop().create_future(), item_id
+        )
+        self._audio_ack = ack
+        event: dict[str, Any] = {"type": command, "event_id": event_id}
+        if item_id is not None:
+            event["item_id"] = item_id
+        try:
+            await self._send_direct(ws, event)
+            return await asyncio.wait_for(ack.future, self._opts.conn_options.timeout)
+        except asyncio.TimeoutError:
+            # The remote buffer's state is unknown. A fresh socket starts empty
+            # and can replay a pending commit from its local snapshot.
+            raise _connection_error(
+                "Qwen did not acknowledge an audio buffer operation",
+                details={"event_type": command},
+            ) from None
+        finally:
+            self._audio_ack = None
+
+    async def _clear_remote_audio(self, ws: aiohttp.ClientWebSocketResponse) -> None:
+        cleared = await self._send_audio_control(
+            ws, "input_audio_buffer.clear", "input_audio_buffer.cleared"
+        )
+        if cleared is None and not self._closing:
+            raise _connection_error(
+                "Qwen rejected an input audio buffer clear",
+                details={"event_type": "input_audio_buffer.clear"},
+            )
+        self._remote_manual_audio = None
+
+    async def _send_manual_audio(
+        self, ws: aiohttp.ClientWebSocketResponse, capture: _ManualAudioBuffer, pcm: bytes
+    ) -> None:
+        self._remote_manual_audio = capture
+        self._audio_appended = True
+        await self._send_direct(ws, _audio_append_event(pcm))
+        capture.sent_bytes += len(pcm)
+
+    async def _commit_manual_audio(
+        self, ws: aiohttp.ClientWebSocketResponse, capture: _ManualAudioBuffer
+    ) -> None:
+        if capture.committed or self._closing:
+            return
+
+        chunk_bytes = (INPUT_SAMPLE_RATE // 10) * _PCM16_BYTES
+        for _ in range(2):
+            if capture.replay:
+                if self._remote_manual_audio is not None:
+                    await self._clear_remote_audio(ws)
+                capture.sent_bytes = 0
+                capture.append_failed = False
+            if self._closing:
+                return
+
+            # Flush the part previewing has not sent yet, including the final
+            # partial packet. On replay the offset is zero.
+            pcm = bytes(capture.pcm[capture.sent_bytes :])
+            for chunk in _iter_pcm_chunks(pcm, chunk_bytes):
+                await self._send_manual_audio(ws, capture, chunk)
+                if capture.append_failed:
+                    break
+            if capture.append_failed:
+                continue
+            for image in capture.images:
+                await self._send_direct(ws, _image_append_event(image))
+
+            result = await self._send_audio_control(
+                ws, "input_audio_buffer.commit", "input_audio_buffer.committed"
+            )
+            if capture.committed or self._closing:
+                return
+            capture.replay = True
+            if result is not None:
+                # A rejected append can arrive after commit was sent. If Qwen
+                # accepted the remaining audio, remove that partial user item
+                # before replaying so it never becomes a second user turn.
+                item_id = result.get("item_id")
+                if not item_id:
+                    raise _connection_error(
+                        "Qwen acknowledged a partial audio commit without an item ID",
+                        details={"event_type": "input_audio_buffer.committed"},
+                    )
+                deleted = await self._send_audio_control(
+                    ws, "conversation.item.delete", "conversation.item.deleted", item_id=item_id
+                )
+                if deleted is None and not self._closing:
+                    raise _connection_error(
+                        "Qwen did not remove a partial audio commit",
+                        details={"event_type": "conversation.item.delete"},
+                    )
+
+        if self._closing:
+            return
+        if self._remote_manual_audio is not None:
+            await self._clear_remote_audio(ws)
+        raise llm.RealtimeError("Qwen could not commit the buffered input audio")
+
+    async def _send_pending_audio_commit(self, ws: aiohttp.ClientWebSocketResponse) -> None:
+        commit = self._active_audio_commit
+        assert commit is not None
+        try:
+            await self._commit_manual_audio(ws, commit.buffer)
+        except llm.RealtimeError as error:
+            self._fail_pending_generations(str(error))
+            self._emit_error(error, recoverable=True)
+        self._active_audio_commit = None
+        self._pending_audio_commits -= 1
+        self._refresh_response_create_ready()
 
     async def _run_ws(
         self,
@@ -1640,16 +1768,21 @@ class RealtimeSession(
                     await self._send_direct(ws, event)
                 self.emit("session_reconnected", llm.RealtimeSessionReconnectedEvent())
 
+            if self._active_audio_commit is not None:
+                await self._send_pending_audio_commit(ws)
             async for event in self._msg_ch:
-                self.emit("aliyun_client_event_queued", event)
-                await self._send_ws_event(ws, event)
-                if _DEBUG:
-                    redacted = dict(event)
-                    if redacted.get("type") == "input_audio_buffer.append":
-                        redacted["audio"] = "..."
-                    logger.debug(
-                        "Qwen realtime client event", extra={"event": redacted}
-                    )
+                if isinstance(event, dict):
+                    await self._send_direct(ws, event)
+                elif not self._closing:
+                    if isinstance(event, _AudioPreview):
+                        if not event.buffer.replay and not event.buffer.discarded:
+                            await self._send_manual_audio(ws, event.buffer, event.pcm)
+                    elif isinstance(event, _AudioClear):
+                        if event.buffer is None or self._remote_manual_audio is event.buffer:
+                            await self._clear_remote_audio(ws)
+                    else:
+                        self._active_audio_commit = event
+                        await self._send_pending_audio_commit(ws)
             expected_close = True
             await ws.close()
 
@@ -1760,9 +1893,69 @@ class RealtimeSession(
                 await self._current_generation.done_fut
         finally:
             await utils.aio.cancel_and_wait(*tasks)
+            if self._remote_manual_audio is not None:
+                self._remote_manual_audio.sent_bytes = 0
+                self._remote_manual_audio.replay = True
+                self._remote_manual_audio = None
+            if self._active_audio_commit is not None:
+                self._active_audio_commit.buffer.replay = True
+            self._discarded_audio_items.clear()
             await ws.close()
 
+    def _handle_audio_ack(self, event: dict[str, Any]) -> bool:
+        event_type = event.get("type")
+        item = event.get("item")
+        item_id = item.get("id") if isinstance(item, dict) else event.get("item_id")
+        if event_type in {
+            "conversation.item.created",
+            "conversation.item.input_audio_transcription.completed",
+        } and item_id in self._discarded_audio_items:
+            return True
+
+        ack = self._audio_ack
+        if ack is None or ack.future.done():
+            return False
+        if event_type == ack.expected and (ack.item_id is None or item_id == ack.item_id):
+            if event_type == "input_audio_buffer.committed":
+                capture = self._remote_manual_audio
+                assert capture is not None
+                self._remote_manual_audio = None
+                if capture.append_failed:
+                    if item_id:
+                        self._discarded_audio_items.add(item_id)
+                    else:
+                        ack.item_events.clear()
+                else:
+                    capture.committed = True
+                    logger.debug(
+                        "Qwen manual audio committed",
+                        extra={
+                            "path": "replay" if capture.replay else "stream",
+                            "duration_s": len(capture.pcm) / _pcm_bytes(1),
+                        },
+                    )
+            ack.future.set_result(event)
+            for pending in ack.item_events:
+                self._handle_server_event(pending)
+            return True
+
+        if ack.expected == "input_audio_buffer.committed" and (
+            event_type == "conversation.item.input_audio_transcription.completed"
+            or (
+                event_type == "conversation.item.created"
+                and isinstance(item, dict)
+                and item.get("role") == "user"
+            )
+        ):
+            # Some provider events may arrive just before the commit receipt.
+            # Hold user items until we know whether this attempt was complete.
+            ack.item_events.append(event)
+            return True
+        return False
+
     def _handle_server_event(self, event: dict[str, Any]) -> None:
+        if self._handle_audio_ack(event):
+            return
         event_type = event.get("type")
         response = event.get("response")
         response_id = (
@@ -1877,8 +2070,15 @@ class RealtimeSession(
             self._handle_conversation_item_created(event)
         elif event_type == "conversation.item.deleted":
             item_id = event.get("item_id")
-            if item_id and self._chat_ctx.get_by_id(item_id):
-                self._chat_ctx.remove(item_id)
+            if item_id:
+                if self._pending_ctx_deletes[item_id]:
+                    # update_chat_ctx already applied the deletion locally. The
+                    # same ID may now refer to a replacement or a later insertion.
+                    self._pending_ctx_deletes[item_id] -= 1
+                    if not self._pending_ctx_deletes[item_id]:
+                        del self._pending_ctx_deletes[item_id]
+                elif self._chat_ctx.get_by_id(item_id):
+                    self._chat_ctx.remove(item_id)
         elif event_type == "response.done":
             self._handle_response_done(event)
         elif event_type == "error":
@@ -2234,6 +2434,30 @@ class RealtimeSession(
         code = error.get("code") or error.get("type")
         message = error.get("message") or "Qwen Audio Realtime returned an error"
         param = error.get("param")
+        if code not in _FATAL_ERROR_CODES:
+            capture = self._remote_manual_audio
+            ack = self._audio_ack
+            if capture is not None and param in {
+                "input_audio_buffer.append", "input_image_buffer.append"
+            }:
+                capture.replay = True
+                capture.append_failed = True
+                logger.warning(
+                    "Qwen rejected buffered input; replaying from the local snapshot at commit",
+                    extra={"event_type": param, "provider_error_code": code},
+                )
+                return
+            if ack is not None and not ack.future.done() and (
+                error.get("event_id") == ack.event_id or param == ack.command
+            ):
+                ack.future.set_result(None)
+                for pending in ack.item_events:
+                    self._handle_server_event(pending)
+                logger.warning(
+                    "Qwen rejected an audio buffer operation",
+                    extra={"event_type": ack.command, "provider_error_code": code},
+                )
+                return
         is_user_speaking_race = (
             param in {None, "response.create"}
             and "user is speaking" in message.lower()

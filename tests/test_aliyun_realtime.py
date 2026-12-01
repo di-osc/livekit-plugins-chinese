@@ -419,6 +419,59 @@ def test_replay_skips_empty_transcript_assistant_items() -> None:
 
 
 @pytest.mark.asyncio
+async def test_chat_context_replaces_changed_ids_before_creating_successors() -> None:
+    ws = _FakeWebSocket()
+    model = RealtimeModel(api_key="test", http_session=_FakeHTTPSession(ws))  # type: ignore[arg-type]
+    session = model.session()
+    try:
+        await _initialize_qwen_session(ws, session)
+        user = llm.ChatMessage(id="item_user", role="user", content=["你好"])
+        assistant = llm.ChatMessage(
+            id="item_assistant", role="assistant", content=["原始完整回复"]
+        )
+        await session.update_chat_ctx(llm.ChatContext([user, assistant]))
+        await _wait_until(lambda: len(ws.sent) == 3)
+
+        updated = assistant.model_copy(update={"content": ["已播放部分"]})
+        following = llm.ChatMessage(id="item_next", role="user", content=["下一个问题"])
+        await session.update_chat_ctx(llm.ChatContext([user, updated, following]))
+        await _wait_until(lambda: len(ws.sent) == 6)
+        events = [json.loads(event) for event in ws.sent[3:]]
+        assert [event["type"] for event in events] == [
+            "conversation.item.delete",
+            "conversation.item.create",
+            "conversation.item.create",
+        ]
+        assert events[0]["item_id"] == updated.id
+        assert events[1]["item"]["id"] == updated.id
+        assert events[1]["item"]["content"][0]["text"] == "已播放部分"
+        assert events[1]["previous_item_id"] == user.id
+        assert events[2]["previous_item_id"] == updated.id
+
+        # Queue another change before either delete acknowledgment is received.
+        latest = updated.model_copy(update={"content": ["最新同步内容"]})
+        desired = llm.ChatContext([user, latest, following])
+        await session.update_chat_ctx(desired)
+        await _wait_until(lambda: len(ws.sent) == 8)
+        for _ in range(2):
+            session._handle_server_event(
+                {"type": "conversation.item.deleted", "item_id": updated.id}
+            )
+        assert [item.id for item in session.chat_ctx.items] == [
+            user.id,
+            latest.id,
+            following.id,
+        ]
+        assert session.chat_ctx.get_by_id(latest.id) == latest
+        await session.update_chat_ctx(desired)
+        await asyncio.sleep(0)
+        assert len(ws.sent) == 8
+    finally:
+        await session.aclose()
+        await model.aclose()
+
+
+@pytest.mark.asyncio
 async def test_initial_generation_instruction_becomes_qwen_user_message() -> None:
     model = RealtimeModel(
         api_key="test",
@@ -1348,73 +1401,233 @@ async def _open_session(**kwargs: object) -> tuple[RealtimeModel, RealtimeSessio
     return model, session, sent
 
 
-@pytest.mark.asyncio
-async def test_manual_commit_without_speech_start_errors() -> None:
-    model, session, sent = await _open_session(turn_detection=None)
-    try:
-        session.push_audio(_audio_frame(_pcm_tone(1, 8_000)))
-        with pytest.raises(llm.RealtimeError, match="speech start"):
-            session.commit_audio()
-        assert _appended_pcm(sent) == b""
-        assert not any(event["type"] == "input_audio_buffer.commit" for event in sent)
-    finally:
-        await session.aclose()
-        await model.aclose()
+async def _open_manual_session(**kwargs: object):
+    ws = _FakeWebSocket()
+    model = RealtimeModel(
+        api_key="test",
+        turn_detection=None,
+        http_session=_FakeHTTPSession(ws),  # type: ignore[arg-type]
+        **kwargs,  # type: ignore[arg-type]
+    )
+    session = model.session()
+    await _initialize_qwen_session(ws, session)
+    return model, session, ws
+
+
+async def _qwen_event(ws: _FakeWebSocket, event_type: str, **details: object) -> None:
+    await ws.incoming.put(
+        SimpleNamespace(type=aiohttp.WSMsgType.TEXT, data=json.dumps({"type": event_type, **details}))
+    )
+
+
+def _sent_event_details(ws: _FakeWebSocket, start: int = 1) -> list[dict]:
+    return [json.loads(event) for event in ws.sent[start:]]
 
 
 @pytest.mark.asyncio
-async def test_manual_mode_commits_preroll_and_speech_only() -> None:
-    model, session, sent = await _open_session(turn_detection=None)
+async def test_manual_commit_with_empty_ring_emits_no_events() -> None:
+    model, session, ws = await _open_manual_session()
     try:
-        session.push_audio(_audio_frame(_pcm_tone(1, 8_000)))
-        session.mark_speech_started()
-        session.push_audio(_audio_frame(_pcm_tone(2, 3_200)))
-        session.mark_speech_stopped()
-        session.push_audio(_audio_frame(_pcm_tone(4, 3_200)))
         session.commit_audio()
-
-        pcm = _appended_pcm(sent)
-        assert pcm == _pcm_tone(1, 4_800) + _pcm_tone(2, 3_200)
-        assert sent[-1]["type"] == "input_audio_buffer.commit"
-        with pytest.raises(llm.RealtimeError, match="speech start"):
-            session.commit_audio()
+        await asyncio.sleep(0)
+        assert _sent_event_details(ws) == []
     finally:
         await session.aclose()
         await model.aclose()
 
 
 @pytest.mark.asyncio
-async def test_manual_mode_keeps_only_the_latest_30_seconds() -> None:
-    model, session, sent = await _open_session(turn_detection=None)
+async def test_manual_mode_streams_and_commits_without_uploading_twice() -> None:
+    model, session, ws = await _open_manual_session()
     try:
-        session.mark_speech_started()
+        first = _pcm_tone(1, 3_200)
+        silence = _pcm_tone(0, 1_600)
+        final = _pcm_tone(2, 800)
+        for pcm in (first, silence, final):
+            session.push_audio(_audio_frame(pcm))
+        await _wait_until(lambda: len(ws.sent) == 4)
+        assert _appended_pcm(_sent_event_details(ws)) == first + silence
+
+        session.commit_audio()
+        await _wait_until(lambda: len(ws.sent) == 6)
+        assert _appended_pcm(_sent_event_details(ws)) == first + silence + final
+        assert _sent_event_types(ws)[-1] == "input_audio_buffer.commit"
+
+        # Frames for the next turn cannot enter the remote buffer before the
+        # previous commit is acknowledged. They stay in their own local copy.
+        next_turn = _pcm_tone(3, 3_200)
+        session.push_audio(_audio_frame(next_turn))
+        session.commit_audio()
+        await asyncio.sleep(0)
+        assert len(ws.sent) == 6
+        await _qwen_event(ws, "input_audio_buffer.committed", item_id="item_first")
+        await _wait_until(lambda: len(ws.sent) == 9)
+        assert _appended_pcm(_sent_event_details(ws, 6)) == next_turn
+        assert _sent_event_types(ws)[-1] == "input_audio_buffer.commit"
+        await _qwen_event(ws, "input_audio_buffer.committed", item_id="item_next")
+        await _wait_until(lambda: session._pending_audio_commits == 0)
+        session.commit_audio()
+        await asyncio.sleep(0)
+        assert len(ws.sent) == 9
+    finally:
+        await session.aclose()
+        await model.aclose()
+
+
+@pytest.mark.asyncio
+async def test_manual_mode_replays_only_latest_30_seconds_after_clear() -> None:
+    model, session, ws = await _open_manual_session()
+    try:
         session.push_audio(_audio_frame(_pcm_tone(1, 16_000)))
+        await _wait_until(lambda: len(ws.sent) == 11)
         session.push_audio(_audio_frame(_pcm_tone(2, 30 * 16_000)))
-        session.commit_audio()
+        await _wait_until(lambda: _sent_event_types(ws)[-1] == "input_audio_buffer.clear")
 
-        pcm = _appended_pcm(sent)
-        assert pcm == _pcm_tone(2, 30 * 16_000)
-        assert len(pcm) / 32_000 == 30
+        session.commit_audio()
+        await asyncio.sleep(0)
+        assert len(ws.sent) == 12
+        await _qwen_event(ws, "input_audio_buffer.cleared")
+        await _wait_until(lambda: _sent_event_types(ws)[-1] == "input_audio_buffer.commit")
+        appended = _appended_pcm(_sent_event_details(ws, 12))
+        assert appended == _pcm_tone(2, 30 * 16_000)
+        assert _sent_event_types(ws).count("input_audio_buffer.clear") == 1
+        await _qwen_event(ws, "input_audio_buffer.committed", item_id="item_latest")
+        await _wait_until(lambda: session._pending_audio_commits == 0)
     finally:
         await session.aclose()
         await model.aclose()
 
 
 @pytest.mark.asyncio
-async def test_manual_mode_skips_short_commit_and_clear_stays_local() -> None:
-    model, session, sent = await _open_session(turn_detection=None)
+async def test_manual_mode_skips_short_commit_and_clear_discards_preview() -> None:
+    model, session, ws = await _open_manual_session()
     try:
-        session.mark_speech_started()
         session.push_audio(_audio_frame(_pcm_tone(1, 800)))
         session.commit_audio()
-        assert sent == []
+        await asyncio.sleep(0)
+        assert _sent_event_details(ws) == []
 
-        session.mark_speech_started()
         session.push_audio(_audio_frame(_pcm_tone(1, 3_200)))
+        await _wait_until(lambda: len(ws.sent) == 3)
         session.clear_audio()
-        assert sent == []
-        with pytest.raises(llm.RealtimeError, match="speech start"):
+        await _wait_until(lambda: _sent_event_types(ws)[-1] == "input_audio_buffer.clear")
+        await _qwen_event(ws, "input_audio_buffer.cleared")
+        await _wait_until(lambda: session._audio_ack is None)
+        session.commit_audio()
+        await asyncio.sleep(0)
+        assert "input_audio_buffer.commit" not in _sent_event_types(ws)
+    finally:
+        await session.aclose()
+        await model.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("late_error", [False, True])
+async def test_manual_mode_replays_rejected_append_before_creating_reply(late_error: bool) -> None:
+    model, session, ws = await _open_manual_session()
+    remote_items = []
+    session.on("remote_item_added", remote_items.append)
+    reply = None
+    try:
+        pcm = _pcm_tone(1, 3_200)
+        session.push_audio(_audio_frame(pcm))
+        await _wait_until(lambda: len(ws.sent) == 3)
+        captured = session._manual_capture
+        if late_error:
             session.commit_audio()
+            reply = session.generate_reply()
+            await _wait_until(lambda: _sent_event_types(ws)[-1] == "input_audio_buffer.commit")
+        await _qwen_event(
+            ws, "error", error={"param": "input_audio_buffer.append", "code": "invalid_value"}
+        )
+        await _wait_until(lambda: captured.append_failed)
+        if late_error:
+            await _qwen_event(
+                ws, "conversation.item.created",
+                item={"id": "item_partial", "type": "message", "role": "user", "content": []},
+            )
+            await _qwen_event(ws, "input_audio_buffer.committed", item_id="item_partial")
+            await _wait_until(lambda: _sent_event_types(ws)[-1] == "conversation.item.delete")
+            assert _sent_event_details(ws)[-1]["item_id"] == "item_partial"
+            assert remote_items == []
+            await _qwen_event(ws, "conversation.item.deleted", item_id="item_partial")
+            replay_start = 5
+        else:
+            session.commit_audio()
+            reply = session.generate_reply()
+            await _wait_until(lambda: _sent_event_types(ws)[-1] == "input_audio_buffer.clear")
+            assert "input_audio_buffer.commit" not in _sent_event_types(ws)
+            await _qwen_event(ws, "input_audio_buffer.cleared")
+            replay_start = 4
+        await _wait_until(
+            lambda: len(ws.sent) == replay_start + 3
+            and _sent_event_types(ws)[-1] == "input_audio_buffer.commit"
+        )
+        assert _appended_pcm(_sent_event_details(ws, replay_start)) == pcm
+        assert "response.create" not in _sent_event_types(ws)
+        await _qwen_event(ws, "input_audio_buffer.committed", item_id="item_complete")
+        await _wait_until(lambda: _sent_event_types(ws)[-1] == "response.create")
+    finally:
+        await session.aclose()
+        if reply is not None:
+            with pytest.raises(llm.RealtimeError, match="session closed"):
+                await reply
+        await model.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("disconnect_at", ["preview", "commit", "rejected_clear"])
+async def test_manual_mode_replays_snapshot_after_reconnect(monkeypatch, disconnect_at) -> None:
+    first_ws = _FakeWebSocket()
+    second_ws = _FakeWebSocket()
+    connections = iter((first_ws, second_ws))
+    http = _FakeHTTPSession(first_ws)
+
+    async def ws_connect(**_kwargs):
+        return next(connections)
+
+    monkeypatch.setattr(http, "ws_connect", ws_connect)
+    monkeypatch.setattr(APIConnectOptions, "_interval_for_retry", lambda *_args: 0)
+    model = RealtimeModel(api_key="test", turn_detection=None, http_session=http)  # type: ignore[arg-type]
+    session = model.session()
+    try:
+        await _initialize_qwen_session(first_ws, session)
+        pcm = _pcm_tone(4, 4_000)
+        session.push_audio(_audio_frame(pcm))
+        await _wait_until(lambda: len(first_ws.sent) == 3)
+        if disconnect_at == "rejected_clear":
+            await _qwen_event(
+                first_ws,
+                "error",
+                error={"param": "input_audio_buffer.append", "code": "invalid_value"},
+            )
+            await _wait_until(lambda: session._manual_capture.append_failed)
+            session.commit_audio()
+            await _wait_until(
+                lambda: _sent_event_types(first_ws)[-1] == "input_audio_buffer.clear"
+            )
+            await _qwen_event(
+                first_ws,
+                "error",
+                error={"param": "input_audio_buffer.clear", "code": "invalid_value"},
+            )
+        else:
+            if disconnect_at == "commit":
+                session.commit_audio()
+                await _wait_until(
+                    lambda: _sent_event_types(first_ws)[-1] == "input_audio_buffer.commit"
+                )
+            await first_ws.incoming.put(
+                SimpleNamespace(type=aiohttp.WSMsgType.CLOSED, data=None)
+            )
+        await _initialize_qwen_session(second_ws, session)
+        if disconnect_at == "preview":
+            assert _sent_event_details(second_ws) == []
+            session.commit_audio()
+        await _wait_until(lambda: _sent_event_types(second_ws)[-1] == "input_audio_buffer.commit")
+        assert _appended_pcm(_sent_event_details(second_ws)) == pcm
+        await _qwen_event(second_ws, "input_audio_buffer.committed", item_id="item_replayed")
+        await _wait_until(lambda: session._pending_audio_commits == 0)
     finally:
         await session.aclose()
         await model.aclose()
@@ -1438,25 +1651,25 @@ async def test_server_vad_still_appends_every_audio_chunk() -> None:
 
 @pytest.mark.asyncio
 async def test_manual_omni_images_are_sent_after_audio_on_commit() -> None:
-    model, session, sent = await _open_session(
-        model="qwen3.5-omni-flash-realtime",
-        turn_detection=None,
-    )
+    model, session, ws = await _open_manual_session(model="qwen3.5-omni-flash-realtime")
     try:
         frame = rtc.VideoFrame(64, 64, rtc.VideoBufferType.RGB24, bytes(64 * 64 * 3))
         session.push_video(frame)
-        assert sent == []
+        assert _sent_event_details(ws) == []
 
-        session.mark_speech_started()
         session.push_audio(_audio_frame(_pcm_tone(1, 3_200)))
+        await _wait_until(lambda: len(ws.sent) == 3)
         session.commit_audio()
+        await _wait_until(lambda: _sent_event_types(ws)[-1] == "input_audio_buffer.commit")
 
-        kinds = [event["type"] for event in sent]
-        assert kinds[-2:] == ["input_image_buffer.append", "input_audio_buffer.commit"]
-        assert "input_audio_buffer.append" in kinds
-        assert kinds.index("input_image_buffer.append") > kinds.index(
-            "input_audio_buffer.append"
-        )
+        kinds = _sent_event_types(ws)[1:]
+        assert kinds == [
+            "input_audio_buffer.append",
+            "input_audio_buffer.append",
+            "input_image_buffer.append",
+            "input_audio_buffer.commit",
+        ]
+        await _qwen_event(ws, "input_audio_buffer.committed", item_id="item_omni")
     finally:
         await session.aclose()
         await model.aclose()

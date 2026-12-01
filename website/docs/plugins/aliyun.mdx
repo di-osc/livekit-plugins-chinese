@@ -211,6 +211,16 @@ turn_detection = aliyun.QwenAudioTurnDetection.smart_turn_v2()
 turn_detection = None
 ```
 
+设置 `turn_detection=None` 后，由 LiveKit 或应用决定何时提交。插件连续接收音频帧，
+在本地保留自上次提交或清空以来最近的 30 秒输入，同时预发到百炼的未提交缓冲。
+静音、背景声和回声也计入这 30 秒。
+
+调用 `commit_audio()` 时，远端副本完整就直接提交。超出 30 秒时，插件停止预发，
+清空远端缓冲，本轮继续在本地保留最近 30 秒。超限、断线重连或追加失败后，
+提交时用本地快照重传。确认提交后释放快照，并允许生成回复。
+`clear_audio()` 丢弃当前待提交音频，已预发的数据也会清空。
+空缓冲及不足 100 毫秒的音频在本地丢弃。
+
 `smart_turn` 判定无效时会带 `reason=turn_invalid`。插件不会为这种停顿等待回复，也不会把它写成用户消息。
 
 ## Qwen-Omni {id="omni"}
