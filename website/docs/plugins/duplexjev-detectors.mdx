@@ -1,0 +1,131 @@
+---
+title: DuplexJev
+teaser: 用 DuplexJev 做轮次检测和打断检测
+section: plugins
+menu:
+  - ['支持能力', 'capabilities']
+  - ['安装与网关', 'setup']
+  - ['轮次检测', 'turn-detection']
+  - ['打断检测', 'interruption']
+  - ['主要参数', 'parameters']
+---
+
+插件调用 DuplexJev 网关的 `/v1/decide`。轮次问题判断用户是说完、还在说、只是附和，还是在犹豫。助手说话期间，重叠语音再用 `barge_in` 问题判断是不是真的要打断。
+
+## 支持能力 {id="capabilities"}
+
+- 轮次检测：实现 LiveKit 1.9 的流式 turn detector，包括 `predict(chat_ctx)` 和 `on_start_of_turn`。
+- 打断检测：助手说话时，把重叠的用户音频交给 DuplexJev 的 `barge_in` 问题。
+- 每次请求包含一道固定英文题。音频和对话上下文沿用原语言。
+- 插件不提供 STT、TTS、LLM 或 RealtimeModel。
+
+在 LiveKit `AgentSession` 的 `turn_handling` 中可以分别配置轮次检测和打断检测。
+
+## 安装与网关 {id="setup"}
+
+```bash
+pip install livekit-plugins-duplexjev-detectors
+# 或
+uv add livekit-plugins-duplexjev-detectors
+```
+
+自托管时先起模型和网关，再把地址交给插件：
+
+```bash
+DUPLEXJEV_API_URL=http://127.0.0.1:8420
+DUPLEXJEV_API_KEY=optional-bearer-token
+```
+
+不设置 `DUPLEXJEV_API_URL` 时，插件使用 DuplexJev 的试用接口。试用接口有频率限制，正式会话应使用自己的网关。
+
+会话必须带 VAD，并且 `min_silence_duration` 至少 0.25 秒。轮次判断本身不需要 STT；流水线会话如果还要把文字交给 LLM，仍然要配 STT。
+
+## 轮次检测 {id="turn-detection"}
+
+```python
+from livekit.agents import AgentSession
+from livekit.plugins import duplexjev_detectors, silero
+
+turn = duplexjev_detectors.TurnDetector(
+    api_url="http://127.0.0.1:8420",
+    on_answers=lambda answers: print(answers["turn"]["answer"]),
+)
+session = AgentSession(
+    stt=...,
+    llm=...,
+    tts=...,
+    vad=silero.VAD.load(min_silence_duration=0.25),
+    turn_handling={"turn_detection": turn},
+)
+turn.attach(session)
+```
+
+`attach()` 监听 `conversation_item_added`，把助手上一句放进后续请求。LiveKit 调用 `predict(chat_ctx)` 时，插件优先使用当时对话里的最后一句助手回复。
+
+`end_of_turn_probability` 是 P(话说完了) 加 P(简短附和)。低于 `unlikely_threshold` 时，会话会等到 `max_delay` 再结束这一轮。
+
+## 打断检测 {id="interruption"}
+
+在 `turn_handling["interruption"]` 中使用 `interruption_options()` 启用 DuplexJev 打断检测。它会接入会话的对话上下文，并优先复用该会话的 DuplexJev `TurnDetector`。使用 VAD 或其他轮次检测器时，打断检测使用默认网关。可传入 `detector=InterruptionDetector(...)` 自定义网关和打断阈值。
+
+```python
+from livekit.agents import AgentSession
+from livekit.plugins import duplexjev_detectors, silero
+
+session = AgentSession(
+    vad=silero.VAD.load(min_silence_duration=0.25),
+    turn_handling={
+        "turn_detection": duplexjev_detectors.TurnDetector(),
+        "interruption": duplexjev_detectors.interruption_options(
+            backchannel_boundary=(0.0, 0.0),
+            resume_false_interruption=False,
+            preserve_backchannel_audio=True,
+        ),
+    },
+    llm=...,
+)
+```
+
+已有会话也可以在启动前用 `install(session=session)` 或 `install(detector, session=session)` 接入。LiveKit 1.9 的打断模式配置支持 `adaptive` 和 `vad`，插件通过兼容层为显式配置 DuplexJev 的会话绑定打断检测器。会话或 Agent 显式设置 `interruption.mode="vad"` 时，由 LiveKit 原生 VAD 处理打断。
+
+助手说话期间，符合触发条件的重叠语音会交给 `barge_in`。判定为抢话后按 LiveKit 的打断配置处理。Realtime 模型需要关闭服务端轮次检测。流水线会话使用打断检测时需要 STT。
+
+对由 LiveKit 控制提交和打断且未使用外部 STT 的 realtime 会话，可以开启 `preserve_backchannel_audio=True`。确认重叠附和时，助手继续播放，插件跳过这次清理、音频提交和回复请求。音频留给 realtime session 后续正常提交。判定尚未返回时，这次重叠的提交最多等到打断预测超时。普通回合继续用原有端点等待。该选项默认关闭，服务端回合检测和应用显式提交沿用 LiveKit 的原流程。
+
+Aliyun 示例使用 `aliyun.QwenAudioRealtime(..., turn_detection=None)`，Omni 模型用 `aliyun.QwenOmniRealtime(..., turn_detection=None)`。LiveKit 把音频帧交给 Aliyun，DuplexJev 的回合检测和打断检测使用会话的 VAD。
+
+重叠大约 0.3 秒后发出第一次请求，之后最多再问两次，每次间隔 1 秒。网关请求失败或返回无效概率时，当前 Agent 的打断处理回退到 LiveKit 原生 VAD，沿用配置的最短语音时长。轮次检测异常时使用 `fallback_probability`。较长重叠上的「不是」会走普通轮次处理，以保留这段用户音频。
+
+### 检测日志
+
+控制台日志级别设为 INFO 可查看每次检测结果及回退。
+
+- `duplexjev turn` 记录每次 TD 预测的 `outcome`。成功时包含 `turn_class`、各选项概率 `probabilities`、结束概率 `probability` 和 `unlikely_threshold`。无音频、网关错误、超时和取消会记录对应的 `reason`。
+- `duplexjev interruption` 记录每次打断预测的 `request_number` 和 `outcome`，成功时包含 `answer`、`probability` 和 `is_interruption`。同一段重叠的最终处理由 `duplexjev interruption decision` 记录，包含抢话、附和、按普通回合继续、回退到 VAD 或未形成判定。两类日志可通过 `stream_id` 和 `overlap_started_at` 对照。
+- `DuplexJev overlap backchannel retained` 表示此次重叠附和实际走了保留音频的路径。`duplexjev interruption wait expired` 表示 EOU 等待到期，打断检测回退到原生 VAD，当前用户输入继续走轮次检测。可用 `overlap_started_at` 对照该段重叠的判定。
+
+预测日志在有上下文时可带 `agent_said` 或 `user_said` 的片段。同一段重叠的打断请求和日志共用开口时保存的助手文本。`user_said` 取最近一次转写，可能来自之前的用户回合。
+
+在 LiveKit worker 外使用时，可以通过 `TurnDetector(http_session=...)` 注入由调用方管理的 HTTP 客户端，或用 `livekit.agents.utils.http_context.open()` 在一组请求之间复用连接。
+
+## 主要参数 {id="parameters"}
+
+`TurnDetector`：
+
+| 参数 | 默认值 | 说明 |
+| --- | --- | --- |
+| `api_url` | `DUPLEXJEV_API_URL` 或试用接口 | 网关根地址 |
+| `api_key` | `DUPLEXJEV_API_KEY` | 网关需要时的 Bearer token |
+| `unlikely_threshold` | `0.5` | 低于该概率时等待 `max_delay` |
+| `window_s` | `8.0` | 每次请求携带的当前用户轮音频长度 |
+| `prediction_timeout` | 试用 4 秒，自托管 1 秒 | LiveKit 等待预测的时间 |
+| `fallback_probability` | `1.0` | 网关失败时报告的结束概率 |
+
+`InterruptionDetector`：
+
+| 参数 | 默认值 | 说明 |
+| --- | --- | --- |
+| `turn_detector` | 必填 | 提供网关地址和助手上一句 |
+| `threshold` | `0.5` | P(yes) 达到该值时判定为打断 |
+
+升级时从构造调用中删除 `lang`、`extra_questions`、`readout` 和 `backchannel_threshold`。轮次检测固定使用 `turn`，打断检测固定使用 `barge_in`。

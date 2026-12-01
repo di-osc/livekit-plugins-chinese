@@ -1,0 +1,39 @@
+[project]
+name = "livekit-plugins-duplexjev-detectors"
+dynamic = ["version"]
+description = "DuplexJev turn detection and interruption detection for LiveKit Agents"
+readme = "README.md"
+authors = [
+    { name = "wangmengdi", email = "790990241@qq.com" }
+]
+keywords = ["webrtc", "realtime", "audio", "livekit", "turn-detection", "duplexjev"]
+requires-python = ">=3.10"
+dependencies = [
+    "livekit-agents>=1.9.0,<1.10",
+    "aiohttp>=3.10.10",
+    "numpy>=1.26",
+]
+
+classifiers = [
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: Apache Software License",
+    "Topic :: Multimedia :: Sound/Audio",
+    "Topic :: Multimedia :: Video",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3 :: Only",
+]
+
+[build-system]
+requires = ["hatchling==1.29.0"]
+build-backend = "hatchling.build"
+
+[tool.hatch.version]
+path = "livekit/plugins/duplexjev_detectors/version.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["livekit"]
+
+[tool.hatch.build.targets.sdist]
+include = ["/livekit"]

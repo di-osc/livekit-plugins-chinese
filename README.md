@@ -9,8 +9,10 @@
 
 ### ✨ 新增
 
+- 阿里云 Qwen-Audio-Live，支持全双工对话和任务委派。
 - 阿里云 Qwen Audio Realtime，支持 3.0 与 3.1。
 - 阿里云 Qwen Omni Realtime，支持语音以及图片、视频输入。
+- DuplexJev 轮次检测与打断检测。
 
 ### 📦 支持调整
 
@@ -47,3 +49,4 @@ uv run examples/volcengine_realtime.py console
 | 阿里云 | ✅ | ✅  | ✅ | ✅ |[点击这里](livekit-plugins/livekit-plugins-aliyun) |
 | Dify | ❎ | ❎  | ✅  | ❎|[点击这里](livekit-plugins/livekit-plugins-dify) |
 | FlashTTS | ❎ | ✅  | ❎ | ❎ |[点击这里](livekit-plugins/livekit-plugins-flashtts) |
+| DuplexJev | ❎ | ❎ | ❎ | ❎ |轮次检测与打断检测，[点击这里](livekit-plugins/livekit-plugins-duplexjev-detectors) |

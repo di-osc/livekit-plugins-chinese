@@ -89,10 +89,8 @@ class LLM(llm.LLM):
                 ),
             ),
         )
-        # openai.AsyncClient.chat is a cached_property that imports
-        # openai.resources.chat (and the beta realtime type tree) on first
-        # access. Force that import here so the first chat() call does not
-        # block the LiveKit event loop.
+        # Resolve the OpenAI Chat resource here so its lazy initialization
+        # does not block the LiveKit event loop during the first chat() call.
         _chat: _AsyncChat = self._client.chat
         assert _chat is self._client.chat
 

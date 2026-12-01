@@ -22,7 +22,7 @@ menu:
 
 <Infobox title="版本基线" emoji="📌">
 
-当前仓库中的插件要求 Python 3.10 及以上，并与 `livekit-agents==1.8.13` 对齐。
+当前仓库中的插件要求 Python 3.10 及以上，并与 `livekit-agents==1.9.0` 对齐。
 从源码运行时请使用仓库现有的 `.venv`，无需另外创建虚拟环境。
 
 </Infobox>
@@ -34,11 +34,12 @@ menu:
 - 希望自由组合识别、文本模型和合成：选择阿里云或火山引擎的 STT + LLM + TTS。
 - 已经在 Dify 编排提示词、知识库或工作流：使用 [Dify LLM](/plugins/dify)。
 - 已自行部署开源 TTS：使用 [FlashTTS](/plugins/flashtts)。
+- 希望用音频判断说完没有、以及是不是真的在打断：使用 [DuplexJev](/plugins/duplexjev-detectors)。
 
 ## 运行要求 {id="requirements"}
 
 - Python 3.10+
-- LiveKit Agents 1.8.13
+- LiveKit Agents 1.9.0
 - 对应服务商已开通的模型或语音资源
 - LiveKit Cloud 凭证，或可用的自托管 LiveKit Server
 - Realtime 场景建议使用稳定的低延迟网络和 16 kHz 单声道麦克风输入

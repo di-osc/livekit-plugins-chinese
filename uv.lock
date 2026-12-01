@@ -14,10 +14,11 @@ members = [
     "livekit-plugins-aliyun",
     "livekit-plugins-chinese",
     "livekit-plugins-difyai",
+    "livekit-plugins-duplexjev-detectors",
     "livekit-plugins-flashtts",
     "livekit-plugins-volcengine",
 ]
-constraints = [{ name = "livekit-agents", specifier = "==1.8.13", index = "https://pypi.org/simple" }]
+constraints = [{ name = "livekit-agents", specifier = "==1.9.0", index = "https://pypi.org/simple" }]
 
 [[package]]
 name = "aiofiles"
@@ -1075,7 +1076,7 @@ wheels = [
 
 [[package]]
 name = "livekit-agents"
-version = "1.8.13"
+version = "1.9.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "aiofiles" },
@@ -1113,9 +1114,9 @@ dependencies = [
     { name = "typing-extensions" },
     { name = "watchfiles" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/d9/24/02eec4182ffa5c8620ccc372dc87e1c353be389b71c6a202fbf9ff730bed/livekit_agents-1.8.13.tar.gz", hash = "sha256:92d626c4a56b88d3290f4fb23d69f7cece4e34410883ed1dbd1494997756883a", size = 2893732, upload-time = "2026-11-18T21:38:21.793Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/a9/1a/7b6600ada047ad56a58ff45e5103550d718ba7ba5663f232301a71a7703f/livekit_agents-1.9.0.tar.gz", hash = "sha256:212d9e199525d4b8753cb93816b1fa1f67108a82927479d7ba0ef030d66f19c4", size = 2918288, upload-time = "2026-11-25T18:30:33.171Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/fc/8c/1e513f8bf61afdd2b2e29230fa03ea1f373716b04280e21971fa022f5b0e/livekit_agents-1.8.13-py3-none-any.whl", hash = "sha256:787a3cc4eeefa6882679e8904d589317d6fa3318acd5ee3d5ba5b0935fd60f18", size = 3031922, upload-time = "2026-11-18T21:38:19.626Z" },
+    { url = "https://files.pythonhosted.org/packages/7f/39/5e9edcf75a6447e9031ab425dea3760b5b7187ea4d7ce970c3c044ae227b/livekit_agents-1.9.0-py3-none-any.whl", hash = "sha256:eb5232188b14007c8e1e43f29dbf9b15159a2effcb58dec7152f8bf9c27923dd", size = 3061187, upload-time = "2026-11-25T18:30:30.631Z" },
 ]
 
 [[package]]
@@ -1224,7 +1225,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "aiohttp", specifier = ">=3.10.10" },
-    { name = "livekit-agents", specifier = ">=1.8.13,<1.9", index = "https://pypi.org/simple" },
+    { name = "livekit-agents", specifier = ">=1.9.0,<1.10", index = "https://pypi.org/simple" },
     { name = "osc-data", specifier = ">=0.2.2" },
     { name = "typing-extensions", specifier = ">=4.12.0" },
 ]
@@ -1268,7 +1269,24 @@ dependencies = [
 ]
 
 [package.metadata]
-requires-dist = [{ name = "livekit-agents", specifier = ">=1.8.13,<1.9", index = "https://pypi.org/simple" }]
+requires-dist = [{ name = "livekit-agents", specifier = ">=1.9.0,<1.10", index = "https://pypi.org/simple" }]
+
+[[package]]
+name = "livekit-plugins-duplexjev-detectors"
+source = { editable = "livekit-plugins/livekit-plugins-duplexjev-detectors" }
+dependencies = [
+    { name = "aiohttp" },
+    { name = "livekit-agents" },
+    { name = "numpy", version = "2.2.6", source = { registry = "https://mirrors.aliyun.com/pypi/simple/" }, marker = "python_full_version < '3.11'" },
+    { name = "numpy", version = "2.3.4", source = { registry = "https://mirrors.aliyun.com/pypi/simple/" }, marker = "python_full_version >= '3.11'" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "aiohttp", specifier = ">=3.10.10" },
+    { name = "livekit-agents", specifier = ">=1.9.0,<1.10", index = "https://pypi.org/simple" },
+    { name = "numpy", specifier = ">=1.26" },
+]
 
 [[package]]
 name = "livekit-plugins-flashtts"
@@ -1281,7 +1299,7 @@ dependencies = [
 
 [package.metadata]
 requires-dist = [
-    { name = "livekit-agents", specifier = ">=1.8.13,<1.9", index = "https://pypi.org/simple" },
+    { name = "livekit-agents", specifier = ">=1.9.0,<1.10", index = "https://pypi.org/simple" },
     { name = "osc-data", specifier = ">=0.2.2" },
     { name = "pydantic" },
 ]
@@ -1300,7 +1318,7 @@ dependencies = [
 
 [package.metadata]
 requires-dist = [
-    { name = "livekit-agents", specifier = ">=1.8.13,<1.9", index = "https://pypi.org/simple" },
+    { name = "livekit-agents", specifier = ">=1.9.0,<1.10", index = "https://pypi.org/simple" },
     { name = "numpy" },
     { name = "openai", specifier = ">=1.75.0" },
     { name = "osc-data", specifier = "==0.2.2" },

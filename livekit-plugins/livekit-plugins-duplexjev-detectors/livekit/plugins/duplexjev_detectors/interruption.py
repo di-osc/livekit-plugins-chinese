@@ -1,0 +1,892 @@
+"""DuplexJev barge-in as a LiveKit interruption detector.
+
+LiveKit 1.9 only accepts ``interruption.mode`` of ``"adaptive"`` or ``"vad"``.
+``install()`` replaces ``AgentActivity._resolve_interruption_detection`` so the
+session uses this detector. While the agent is speaking, overlapping user audio
+goes to ``/v1/decide`` with the ``barge_in`` question.
+
+The detector shares the gateway and ``assistant_said`` with a ``TurnDetector``.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import time
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from typing import Any, Literal, cast
+from uuid import uuid4
+from weakref import WeakKeyDictionary, ref
+
+import aiohttp
+import numpy as np
+
+from livekit import rtc
+from livekit.agents import AgentSession, InterruptionOptions, inference, llm, vad
+from livekit.agents.inference.interruption import (
+    OverlappingSpeechEvent,
+    _AgentSpeechEndedSentinel,
+    _AgentSpeechStartedSentinel,
+    _FlushSentinel,
+    _OverlapSpeechEndedSentinel,
+    _OverlapSpeechStartedSentinel,
+)
+from livekit.agents.voice.agent_activity import AgentActivity
+from livekit.agents.voice.audio_recognition import AudioRecognition, _EndOfTurnInfo
+
+from .client import (
+    BARGE_IN_QUESTION,
+    SAMPLE_RATE,
+    InvalidGatewayResponse,
+    decision_answer,
+    http_session,
+    snippet,
+    wav16k,
+)
+from .log import logger
+from .turn_detector import TurnDetector
+
+# The hosted gateway is one shot and often takes 2–3 s. Ask after a short
+# overlap, then again once a second, instead of polling every 100 ms.
+_MIN_OVERLAP_S = 0.3
+_SHORT_OVERLAP_S = 0.15
+# A "no" on a longer overlap must not be reported as a backchannel. LiveKit
+# would drop that turn, clear the audio, and let the agent keep speaking.
+_KEEP_TURN_S = 0.5
+_RECHECK_S = 1.0
+_MAX_REQUESTS = 3
+_WINDOW_S = 3.0
+_PREFIX_S = 0.3
+_RING_S = 8.0
+
+
+class InterruptionDetector:
+    """Decide a real barge-in with DuplexJev's ``barge_in`` question.
+
+    ``stream()`` speaks LiveKit's interruption protocol: ``push_frame``, async
+    iteration of ``OverlappingSpeechEvent``, and ``aclose``.
+    """
+
+    def __init__(
+        self,
+        turn_detector: TurnDetector,
+        *,
+        threshold: float = 0.5,
+    ) -> None:
+        if not 0.0 <= threshold <= 1.0:
+            raise ValueError("threshold must be between 0 and 1")
+        self._turn = turn_detector
+        self._decide_url = turn_detector._decide_url
+        self._headers = dict(turn_detector._headers)
+        self._timeout = turn_detector._prediction_timeout
+        self.threshold = threshold
+
+    @property
+    def model(self) -> str:
+        return "DuplexJev"
+
+    @property
+    def provider(self) -> str:
+        return "duplexjev"
+
+    def stream(self, **_kwargs: Any) -> InterruptionStream:
+        return InterruptionStream(self)
+
+    async def classify(
+        self, pcm: np.ndarray, *, assistant_said: str | None = None
+    ) -> tuple[float, str, float | None]:
+        """Return ``(P(yes), answer, server_ms)``. Raises if the gateway fails."""
+        payload: dict[str, Any] = {
+            "audio_b64": base64.b64encode(wav16k(pcm)).decode(),
+            "format": "wav",
+            "lang": "en",
+            "questions": [BARGE_IN_QUESTION],
+        }
+        if assistant_said is None:
+            assistant_said = self._turn.assistant_said
+        if assistant_said:
+            payload["assistant_said"] = assistant_said
+        timeout = aiohttp.ClientTimeout(total=self._timeout)
+        async with (
+            http_session(self._turn._http_session) as session,
+            session.post(
+                self._decide_url, json=payload, headers=self._headers, timeout=timeout
+            ) as resp,
+        ):
+            if resp.status != 200:
+                raise aiohttp.ClientResponseError(
+                    resp.request_info, resp.history, status=resp.status
+                )
+            data = await resp.json()
+        answer, scores = decision_answer(data, BARGE_IN_QUESTION)
+        if "yes" not in scores:
+            raise InvalidGatewayResponse("missing yes probability for barge_in")
+        server_ms = data.get("ms")
+        return (
+            scores["yes"],
+            answer["answer"],
+            float(server_ms) if server_ms is not None else None,
+        )
+
+
+class _VADFallback(OverlappingSpeechEvent):
+    """Signal that LiveKit should take over interruption detection."""
+
+
+@dataclass
+class _PendingOverlap:
+    started_at: float
+    done: asyncio.Future[None]
+    deadline: float | None = None
+
+    def finish(self) -> None:
+        if not self.done.done():
+            self.done.set_result(None)
+
+
+class InterruptionStream:
+    def __init__(
+        self,
+        detector: InterruptionDetector,
+        *,
+        pending_overlap: Callable[[float], _PendingOverlap | None] | None = None,
+    ) -> None:
+        self._detector = detector
+        self._stream_id = uuid4().hex
+        self._pending_overlap = pending_overlap
+        self._pending: _PendingOverlap | None = None
+        self._in: asyncio.Queue[Any] = asyncio.Queue()
+        self._out: asyncio.Queue[OverlappingSpeechEvent | None] = asyncio.Queue()
+        self._closed = False
+        self._task = asyncio.create_task(self._run(), name="duplexjev_barge_in")
+
+        self._chunks: list[np.ndarray] = []
+        self._n = 0
+        self._origin = 0
+        self._in_rate: int | None = None
+        self._resampler: rtc.AudioResampler | None = None
+
+        self._agent = False
+        self._overlap = False
+        self._emitted = False
+        self._end_pending = False
+        self._gen = 0
+        self._requests = 0
+        self._inflight: asyncio.Task[None] | None = None
+        self._negative: tuple[float, float | None, float] | None = None
+        self._started_at: float | None = None
+        self._overlap_mark = 0
+        self._overlap_end: int | None = None
+        # the exchange this overlap belongs to, snapshotted when the overlap starts
+        self._agent_said = ""
+        self._user_said = ""
+
+    def _context(self) -> dict[str, Any]:
+        extra: dict[str, Any] = {
+            "stream_id": self._stream_id,
+            "overlap_started_at": self._started_at,
+            "question": BARGE_IN_QUESTION["text"],
+            "threshold": self._detector.threshold,
+        }
+        if self._agent_said:
+            extra["agent_said"] = snippet(self._agent_said)
+        if self._user_said:
+            extra["user_said"] = self._user_said
+        return extra
+
+    def push_frame(self, frame: Any) -> None:
+        if not self._closed:
+            self._in.put_nowait(frame)
+
+    def __aiter__(self) -> InterruptionStream:
+        return self
+
+    async def __anext__(self) -> OverlappingSpeechEvent:
+        event = await self._out.get()
+        if event is None:
+            raise StopAsyncIteration
+        return event
+
+    async def aclose(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self._gen += 1
+        self._cancel_request("stream_closed")
+        if self._overlap and not self._emitted:
+            self._log_decision("undecided", "stream_closed")
+        if not self._task.done():
+            self._task.cancel()
+        try:
+            await self._task
+        except asyncio.CancelledError:
+            pass
+        if self._pending is not None:
+            self._pending.finish()
+        self._out.put_nowait(None)
+
+    async def _run(self) -> None:
+        while True:
+            frame = await self._in.get()
+            if frame is None:
+                break
+            self._handle(frame)
+
+    def _handle(self, frame: Any) -> None:
+        if isinstance(frame, _AgentSpeechStartedSentinel):
+            self._agent = True
+            return
+        if isinstance(frame, _AgentSpeechEndedSentinel):
+            self._agent = False
+            if self._overlap and not self._emitted:
+                self._on_overlap_end(
+                    _OverlapSpeechEndedSentinel(ended_at=time.time(), agent_ended=True)
+                )
+            return
+        if isinstance(frame, _FlushSentinel):
+            return
+        if isinstance(frame, _OverlapSpeechStartedSentinel):
+            self._on_overlap_start(frame)
+            return
+        if isinstance(frame, _OverlapSpeechEndedSentinel):
+            self._on_overlap_end(frame)
+            return
+        if isinstance(frame, rtc.AudioFrame):
+            self._push_audio(frame)
+            if self._agent and self._overlap:
+                self._maybe_request()
+
+    def _on_overlap_start(self, frame: _OverlapSpeechStartedSentinel) -> None:
+        self._gen += 1
+        self._cancel_request("superseded")
+        if self._overlap and not self._emitted:
+            self._log_decision("undecided", "superseded")
+        self._overlap = True
+        self._emitted = False
+        self._end_pending = False
+        self._requests = 0
+        self._negative = None
+        self._overlap_end = None
+        self._started_at = frame._started_at
+        if self._pending_overlap is not None:
+            self._pending = self._pending_overlap(frame._started_at)
+        self._agent_said = self._detector._turn.assistant_said
+        self._user_said = snippet(self._detector._turn.last_user_transcript)
+        back = int(max(0.0, frame._speech_duration) * SAMPLE_RATE)
+        self._overlap_mark = max(self._origin, self._origin + self._n - back)
+        self._maybe_request()
+
+    def _on_overlap_end(self, frame: _OverlapSpeechEndedSentinel) -> None:
+        if self._emitted or not self._overlap:
+            self._overlap = False
+            return
+        if frame._agent_ended:
+            # The user already stopped during playout. A real verdict on that
+            # segment can still settle the pending EOU after playout ends.
+            if self._pending is not None and self._end_pending:
+                return
+            self._gen += 1
+            self._overlap = False
+            self._cancel_request("agent_ended")
+            self._emit(False, 0.0, None, 0.0, agent_ended=True, reason="agent_ended")
+            return
+        if self._started_at is not None:
+            # The VAD backdates its end past the trailing silence. Freeze this
+            # boundary so subsequent frames cannot turn a short "no" into a long turn.
+            spoken_samples = round(
+                max(0.0, frame._ended_at - self._started_at) * SAMPLE_RATE
+            )
+            self._overlap_end = self._overlap_mark + min(
+                spoken_samples, self._overlap_samples()
+            )
+        self._end_pending = True
+        if self._inflight is not None:
+            return
+        if self._negative is not None:
+            probability, server_ms, elapsed = self._negative
+            self._settle_no(probability, server_ms, elapsed)
+            return
+        if self._overlap_samples() >= int(_SHORT_OVERLAP_S * SAMPLE_RATE):
+            self._start_request()
+            return
+        self._emit(False, 0.0, None, 0.0, reason="too_short")
+
+    def _maybe_request(self) -> None:
+        if (
+            self._emitted
+            or not self._overlap
+            or self._end_pending
+            or self._inflight is not None
+            or self._requests >= _MAX_REQUESTS
+        ):
+            return
+        target = int((_MIN_OVERLAP_S + self._requests * _RECHECK_S) * SAMPLE_RATE)
+        if self._overlap_samples() < target:
+            return
+        self._start_request()
+
+    def _start_request(self) -> None:
+        pcm = self._window()
+        if len(pcm) == 0:
+            return
+        self._requests += 1
+        if self._pending is not None:
+            self._pending.deadline = time.monotonic() + self._detector._timeout
+        gen = self._gen
+        self._inflight = asyncio.create_task(
+            self._decide(gen, pcm, self._agent_said), name="duplexjev_barge_in_request"
+        )
+
+    def _cancel_request(self, reason: str) -> None:
+        task, self._inflight = self._inflight, None
+        if task is not None and not task.done():
+            logger.info(
+                "duplexjev interruption",
+                extra={
+                    "stream_id": self._stream_id,
+                    "overlap_started_at": self._started_at,
+                    "request_number": self._requests,
+                    "outcome": "cancelled",
+                    "reason": reason,
+                },
+            )
+            task.cancel()
+
+    async def _decide(self, gen: int, pcm: np.ndarray, assistant_said: str) -> None:
+        started = time.perf_counter()
+        try:
+            probability, answer, server_ms = await self._detector.classify(
+                pcm, assistant_said=assistant_said
+            )
+            failed: Exception | None = None
+        except asyncio.CancelledError:
+            return
+        except Exception as exc:
+            probability, answer, server_ms = 0.0, "", None
+            failed = exc
+        if gen != self._gen or self._emitted:
+            return
+        if self._inflight is asyncio.current_task():
+            self._inflight = None
+        elapsed = time.perf_counter() - started
+        if failed is not None:
+            reason = (
+                "invalid_response"
+                if isinstance(failed, InvalidGatewayResponse)
+                else "request_timeout"
+                if isinstance(failed, asyncio.TimeoutError)
+                else "request_failed"
+            )
+            extra = {
+                **self._context(),
+                "request_number": self._requests,
+                "outcome": "fallback",
+                "reason": reason,
+                "error_type": type(failed).__name__,
+                "fallback_to": "vad",
+            }
+            if isinstance(failed, aiohttp.ClientResponseError):
+                extra["http_status"] = failed.status
+            logger.warning("duplexjev interruption", extra=extra)
+            self._emit(False, 0.0, None, elapsed, reason=reason, fallback=True)
+            return
+        logger.info(
+            "duplexjev interruption",
+            extra={
+                "answer": answer,
+                "probability": probability,
+                "is_interruption": probability >= self._detector.threshold,
+                "request_number": self._requests,
+                "outcome": "predicted",
+                **({} if server_ms is None else {"server_ms": server_ms}),
+                **self._context(),
+            },
+        )
+        if probability >= self._detector.threshold:
+            self._emit(True, probability, server_ms, elapsed)
+            return
+        self._negative = (probability, server_ms, elapsed)
+        if self._end_pending:
+            self._settle_no(probability, server_ms, elapsed)
+
+    def _settle_no(
+        self, probability: float, server_ms: float | None, elapsed: float
+    ) -> None:
+        if self._overlap_samples() >= int(_KEEP_TURN_S * SAMPLE_RATE):
+            self._log_decision("keep_turn", "long_overlap", probability=probability)
+            self._emitted = True
+            self._overlap = False
+            self._end_pending = False
+            if self._pending is not None:
+                self._pending.finish()
+            return
+        self._emit(False, probability, server_ms, elapsed)
+
+    def _log_decision(
+        self, decision: str, reason: str, *, probability: float | None = None
+    ) -> None:
+        logger.info(
+            "duplexjev interruption decision",
+            extra={
+                "stream_id": self._stream_id,
+                "overlap_started_at": self._started_at,
+                "decision": decision,
+                "reason": reason,
+                "probability": probability,
+                "num_requests": self._requests,
+                "overlap_s": round(self._overlap_samples() / SAMPLE_RATE, 3),
+            },
+        )
+
+    def _emit(
+        self,
+        is_interruption: bool,
+        probability: float,
+        server_ms: float | None,
+        elapsed: float,
+        *,
+        agent_ended: bool = False,
+        reason: str = "model",
+        fallback: bool = False,
+    ) -> None:
+        if self._emitted:
+            return
+        decision = (
+            "vad_fallback"
+            if fallback
+            else "undecided"
+            if agent_ended
+            else "interrupt"
+            if is_interruption
+            else "backchannel"
+        )
+        self._log_decision(
+            decision, reason, probability=probability if reason == "model" else None
+        )
+        self._emitted = True
+        self._overlap = False
+        self._end_pending = False
+        now = time.time()
+        delay = 0.0 if self._started_at is None else max(0.0, now - self._started_at)
+        event_type = _VADFallback if fallback else OverlappingSpeechEvent
+        self._out.put_nowait(
+            event_type(
+                is_interruption=is_interruption,
+                agent_ended=agent_ended,
+                probability=probability,
+                total_duration=elapsed,
+                prediction_duration=0.0 if server_ms is None else server_ms / 1000.0,
+                detection_delay=delay,
+                overlap_started_at=self._started_at,
+                detected_at=now,
+                num_requests=self._requests,
+            )
+        )
+
+    def _push_audio(self, frame: rtc.AudioFrame) -> None:
+        pcm = np.frombuffer(frame.data, dtype=np.int16)
+        if frame.num_channels > 1:
+            pcm = pcm.reshape(-1, frame.num_channels).mean(axis=1).astype(np.int16)
+        if frame.sample_rate != self._in_rate:
+            self._in_rate = frame.sample_rate
+            self._resampler = (
+                rtc.AudioResampler(
+                    frame.sample_rate,
+                    SAMPLE_RATE,
+                    num_channels=1,
+                    quality=rtc.AudioResamplerQuality.QUICK,
+                )
+                if frame.sample_rate != SAMPLE_RATE
+                else None
+            )
+        if self._resampler is None:
+            self._append(pcm.copy())
+            return
+        mono = rtc.AudioFrame(pcm.tobytes(), frame.sample_rate, 1, len(pcm))
+        for out in self._resampler.push(mono):
+            self._append(np.frombuffer(out.data, dtype=np.int16).copy())
+
+    def _append(self, pcm: np.ndarray) -> None:
+        if not len(pcm):
+            return
+        self._chunks.append(pcm)
+        self._n += len(pcm)
+        limit = int(_RING_S * SAMPLE_RATE)
+        while self._chunks and self._n - len(self._chunks[0]) >= limit:
+            dropped = self._chunks.pop(0)
+            self._n -= len(dropped)
+            self._origin += len(dropped)
+
+    def _overlap_samples(self) -> int:
+        end = (
+            self._overlap_end
+            if self._overlap_end is not None
+            else self._origin + self._n
+        )
+        return end - self._overlap_mark
+
+    def _window(self) -> np.ndarray:
+        if not self._chunks:
+            return np.zeros(0, np.int16)
+        pcm = np.concatenate(self._chunks)
+        end = self._origin + self._n
+        if self._overlap_end is not None:
+            end = min(end, self._overlap_end)
+        begin = max(
+            self._overlap_mark - int(_PREFIX_S * SAMPLE_RATE),
+            end - int(_WINDOW_S * SAMPLE_RATE),
+        )
+        begin = max(begin, self._origin)
+        return pcm[begin - self._origin : max(0, end - self._origin)]
+
+
+class _PreservingDetector:
+    """An activity's DuplexJev detector and its current overlap."""
+
+    def __init__(self, detector: InterruptionDetector) -> None:
+        self.detector = detector
+        self.overlap: _PendingOverlap | None = None
+
+    def stream(self) -> InterruptionStream:
+        return InterruptionStream(self.detector, pending_overlap=self.overlap_at)
+
+    def overlap_at(self, started_at: float | None) -> _PendingOverlap | None:
+        overlap = self.overlap
+        return (
+            overlap
+            if overlap is not None and overlap.started_at == started_at
+            else None
+        )
+
+
+@dataclass
+class _SessionBinding:
+    detector: InterruptionDetector
+    preserve_backchannel_audio: bool
+    warned: bool = False
+
+
+@dataclass(frozen=True)
+class _InterruptionConfig:
+    detector: InterruptionDetector | None
+    preserve_backchannel_audio: bool
+
+
+class _DuplexJevInterruptionOptions(InterruptionOptions):
+    _duplexjev: _InterruptionConfig
+
+
+_detector: InterruptionDetector | None = None
+_session_bindings: WeakKeyDictionary[AgentSession, _SessionBinding] = (
+    WeakKeyDictionary()
+)
+_original_resolver = AgentActivity._resolve_interruption_detection
+_original_on_start_of_speech = getattr(AgentActivity, "on_start_of_speech", None)
+_original_on_overlap_speech = getattr(AgentActivity, "on_overlap_speech", None)
+_original_on_backchannel_confirmed = getattr(
+    AgentActivity, "on_backchannel_confirmed", None
+)
+_original_on_end_of_turn = getattr(AgentActivity, "on_end_of_turn", None)
+_original_run_eou = getattr(AudioRecognition, "_run_eou_detection", None)
+_original_clear_user_turn = getattr(AudioRecognition, "_clear_user_turn", None)
+_preservation_hooks_available = all(
+    callable(hook)
+    for hook in (
+        _original_on_start_of_speech,
+        _original_on_overlap_speech,
+        _original_on_backchannel_confirmed,
+        _original_on_end_of_turn,
+        _original_run_eou,
+        _original_clear_user_turn,
+    )
+)
+
+
+def interruption_options(
+    *,
+    detector: InterruptionDetector | None = None,
+    preserve_backchannel_audio: bool = False,
+    **options: Any,
+) -> InterruptionOptions:
+    """Configure DuplexJev under ``AgentSession.turn_handling["interruption"]``.
+
+    By default the detector shares the session's DuplexJev TurnDetector, or uses
+    the default gateway if the session has another turn detector. Extra keywords
+    are LiveKit interruption options. Audio preservation is opt-in.
+    """
+    _install_hooks(preserve_backchannel_audio)
+    # LiveKit 1.9 preserves provider-specific keys when it applies defaults.
+    return _DuplexJevInterruptionOptions(
+        **options,
+        _duplexjev=_InterruptionConfig(detector, preserve_backchannel_audio),
+    )
+
+
+def install(
+    detector: InterruptionDetector | None = None,
+    *,
+    session: AgentSession | None = None,
+    preserve_backchannel_audio: bool = False,
+) -> None:
+    """Install DuplexJev interruption detection before starting the session.
+
+    With only a session, reuse its configured DuplexJev TurnDetector and attach
+    it to conversation events. Pass a detector explicitly to customize
+    interruption detection or to set the process default without a session.
+    Audio preservation is opt-in for client-controlled realtime sessions.
+    """
+    global _detector
+    turn = None
+    if detector is None:
+        turn = session.turn_detection if session is not None else None
+        if not isinstance(turn, TurnDetector):
+            raise ValueError(
+                "Specify an interruption detector or configure a DuplexJev "
+                "TurnDetector on the AgentSession"
+            )
+        detector = InterruptionDetector(turn)
+
+    if session is None:
+        if preserve_backchannel_audio:
+            raise ValueError("preserve_backchannel_audio requires an AgentSession")
+        _detector = detector
+    else:
+        if session._started or session._activity is not None:
+            raise RuntimeError("install DuplexJev before starting the AgentSession")
+        _bind_session(session, detector, preserve_backchannel_audio)
+        if turn is not None:
+            turn.attach(session)
+
+    _install_hooks(preserve_backchannel_audio)
+
+
+def _bind_session(
+    session: AgentSession,
+    detector: InterruptionDetector,
+    preserve_backchannel_audio: bool,
+) -> _SessionBinding:
+    if session not in _session_bindings:
+        session_ref = ref(session)
+
+        def on_close(_event: Any) -> None:
+            if (closed_session := session_ref()) is not None:
+                _session_bindings.pop(closed_session, None)
+
+        session.once("close", on_close)
+    binding = _SessionBinding(detector, preserve_backchannel_audio)
+    _session_bindings[session] = binding
+    return binding
+
+
+def _install_hooks(preserve_backchannel_audio: bool) -> None:
+    AgentActivity._resolve_interruption_detection = _resolve_interruption_detection  # type: ignore[method-assign]
+    AgentActivity.on_overlap_speech = _on_overlap_speech  # type: ignore[method-assign]
+    if preserve_backchannel_audio and _preservation_hooks_available:
+        AgentActivity.on_start_of_speech = _on_start_of_speech  # type: ignore[method-assign]
+        AgentActivity.on_backchannel_confirmed = _on_backchannel_confirmed  # type: ignore[method-assign]
+        AgentActivity.on_end_of_turn = _on_end_of_turn  # type: ignore[method-assign]
+        AudioRecognition._run_eou_detection = _run_eou_detection  # type: ignore[method-assign]
+        AudioRecognition._clear_user_turn = _clear_user_turn  # type: ignore[method-assign]
+
+
+def _resolve_interruption_detection(
+    self: AgentActivity,
+) -> (
+    InterruptionDetector
+    | _PreservingDetector
+    | inference.AdaptiveInterruptionDetector
+    | None
+):
+    session = self._session
+    if (
+        session.interruption_detection == "vad"
+        or self._agent.interruption_detection == "vad"
+    ):
+        return _original_resolver(self)
+    binding = _session_bindings.get(session)
+    if binding is None:
+        options: Mapping[str, object] = session.options.interruption
+        config = options.get("_duplexjev")
+        if isinstance(config, _InterruptionConfig):
+            detector = config.detector
+            if detector is None:
+                turn = session.turn_detection
+                if not isinstance(turn, TurnDetector):
+                    turn = TurnDetector()
+                detector = InterruptionDetector(turn)
+            binding = _bind_session(
+                session, detector, config.preserve_backchannel_audio
+            )
+            detector._turn.attach(session)
+
+    detector = binding.detector if binding is not None else _detector
+    if detector is None:
+        return _original_resolver(self)
+
+    realtime = self.llm if isinstance(self.llm, llm.RealtimeModel) else None
+    compatible = (
+        not self._text_only
+        and self.vad is not None
+        and self.allow_interruptions
+        and self._turn_detection not in ("manual", "realtime_llm")
+        and (
+            self.stt is not None
+            if realtime is None
+            else not self._rt_turn_detection_enabled
+        )
+    )
+    if binding is not None and binding.preserve_backchannel_audio:
+        if (
+            _preservation_hooks_available
+            and compatible
+            and realtime is not None
+            and self.stt is None
+        ):
+            return _PreservingDetector(detector)
+        if not binding.warned:
+            binding.warned = True
+            logger.warning(
+                "DuplexJev backchannel audio preservation requires a compatible "
+                "client-controlled realtime session without external STT"
+            )
+    return detector if compatible else None
+
+
+def _preserving_detector(
+    recognition: AudioRecognition | None,
+) -> _PreservingDetector | None:
+    if recognition is None or recognition._closing.is_set():
+        return None
+    detector = recognition._interruption_detection
+    return detector if isinstance(detector, _PreservingDetector) else None
+
+
+def _on_start_of_speech(
+    self: AgentActivity, ev: vad.VADEvent | None, speech_start_time: float
+) -> None:
+    recognition = self._audio_recognition
+    detector = _preserving_detector(recognition)
+    if detector is not None:
+        detector.overlap = None
+    _original_on_start_of_speech(self, ev, speech_start_time)
+    if detector is not None and recognition is not None and recognition._overlap_open:
+        detector.overlap = _PendingOverlap(
+            speech_start_time, asyncio.get_running_loop().create_future()
+        )
+
+
+def _on_overlap_speech(self: AgentActivity, ev: OverlappingSpeechEvent) -> None:
+    overlap = None
+    detector = _preserving_detector(self._audio_recognition)
+    if isinstance(self._interruption_detector, _PreservingDetector):
+        if detector is not None:
+            overlap = detector.overlap_at(ev.overlap_started_at)
+        if overlap is None or overlap.done.done():
+            logger.info(
+                "duplexjev interruption ignored",
+                extra={
+                    "overlap_started_at": ev.overlap_started_at,
+                    "is_interruption": ev.is_interruption,
+                    "reason": "overlap_already_resolved",
+                },
+            )
+            return
+
+    if isinstance(ev, _VADFallback):
+        self._fallback_to_vad_interruption()
+    else:
+        _original_on_overlap_speech(self, ev)
+    if overlap is not None:
+        overlap.finish()
+
+
+def _on_backchannel_confirmed(self: AgentActivity) -> None:
+    detector = _preserving_detector(self._audio_recognition)
+    if detector is None or detector.overlap is None:
+        _original_on_backchannel_confirmed(self)
+
+
+def _on_end_of_turn(self: AgentActivity, info: _EndOfTurnInfo) -> bool:
+    detector = _preserving_detector(self._audio_recognition)
+    if detector is not None and (overlap := detector.overlap) is not None:
+        detector.overlap = None
+        if (
+            info.backchannel_over_agent
+            and not info.skip_reply
+            and not self._scheduling_paused
+            and not self._new_turns_blocked
+        ):
+            logger.info(
+                "DuplexJev overlap backchannel retained",
+                extra={"overlap_started_at": overlap.started_at},
+            )
+            return True
+    return _original_on_end_of_turn(self, info)
+
+
+def _clear_user_turn(self: AudioRecognition) -> None:
+    if (detector := _preserving_detector(self)) is not None:
+        detector.overlap = None
+        self._overlap_in_current_turn = False
+        self._turn_backchannel_over_agent = False
+    _original_clear_user_turn(self)
+
+
+def _run_eou_detection(
+    self: AudioRecognition,
+    chat_ctx: llm.ChatContext,
+    *,
+    trigger: Literal["vad", "stt", "manual"],
+    skip_reply: bool = False,
+) -> None:
+    detector = _preserving_detector(self)
+    overlap = detector.overlap if detector is not None else None
+    if trigger != "vad" or detector is None or overlap is None or overlap.done.done():
+        _original_run_eou(self, chat_ctx, trigger=trigger, skip_reply=skip_reply)
+        return
+
+    # The overlap-end sentinel may still be queued when the VAD calls EOU.
+    # Bound the wait by the active inference deadline or one request budget.
+    now = time.monotonic()
+    deadline = (
+        overlap.deadline
+        if overlap.deadline is not None
+        else now + detector.detector._timeout
+    )
+
+    async def wait_for_overlap() -> None:
+        closing = asyncio.create_task(self._closing.wait())
+        try:
+            await asyncio.wait(
+                (overlap.done, closing),
+                timeout=max(0.0, deadline - time.monotonic()),
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+        finally:
+            closing.cancel()
+        if (
+            self._closing.is_set()
+            or self._end_of_turn_task is not asyncio.current_task()
+            or detector.overlap is not overlap
+        ):
+            return
+        if not overlap.done.done():
+            detector.overlap = None
+            logger.info(
+                "duplexjev interruption wait expired",
+                extra={
+                    "overlap_started_at": overlap.started_at,
+                    "action": "fallback_to_vad",
+                },
+            )
+            # The EOU deadline can expire before the HTTP timeout reaches the stream.
+            cast(AgentActivity, self._hooks)._fallback_to_vad_interruption()
+        self._end_of_turn_task = None
+        _original_run_eou(self, chat_ctx, trigger=trigger, skip_reply=skip_reply)
+
+    if self._end_of_turn_task is not None:
+        self._end_of_turn_task.cancel()
+    self._end_of_turn_task = asyncio.create_task(
+        wait_for_overlap(), name="duplexjev_overlap_eou"
+    )

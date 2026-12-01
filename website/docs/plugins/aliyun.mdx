@@ -9,13 +9,14 @@ menu:
   - ['TTS', 'tts']
   - ['LLM', 'llm']
   - ['Realtime', 'realtime']
+  - ['Audio Live', 'audio-live']
   - ['Qwen-Omni', 'omni']
   - ['模型与音色', 'voices']
   - ['自定义音色', 'cloned-voice']
   - ['常见问题', 'faq']
 ---
 
-阿里云插件同时提供传统 STT + LLM + TTS 流水线，以及 Qwen Audio、Qwen-Omni 端到端实时语音。Audio 使用 `QwenAudioRealtime`，Omni 使用 `QwenOmniRealtime`。旧的 `RealtimeModel` 仍可用，但会发出废弃警告，并将在后续版本删除。
+阿里云插件同时提供传统 STT + LLM + TTS 流水线，以及 Qwen Audio、Qwen-Omni 端到端实时语音。Audio 使用 `QwenAudioRealtime`，全双工 Qwen-Audio-Live 使用 `QwenAudioLive`，Omni 使用 `QwenOmniRealtime`。
 
 ## 支持能力 {id="capabilities"}
 
@@ -23,6 +24,7 @@ menu:
 - TTS：CosyVoice 流式语音合成，默认模型为 `cosyvoice-v3-flash`，默认音色为 `longanyang`。
 - LLM：百炼 OpenAI 兼容接口中的 Qwen 文本模型，默认模型为 `qwen-plus`。
 - Realtime：Qwen Audio 3.0 / 3.1，以及 Qwen-Omni 3.5 / 3.8。Audio 与 Omni 默认轮次检测都是 `server_vad`。
+- Audio Live：Qwen-Audio-Live 全双工。前台模型边听边说，任务可以委派给应用或后台模型。
 
 ## 安装与凭证 {id="setup"}
 
@@ -267,6 +269,25 @@ turn_detection = aliyun.QwenOmniTurnDetection.semantic_vad_ec()
 ```
 
 Omni 不接受 `smart_turn` 和 `smart_turn_v2`。视频帧会编码成 JPEG，大约每秒发送一帧，并且必须先发送过至少一段音频。Qwen Audio 模型会丢弃视频帧。`qwen3.8-omni-flash-realtime` 不能用默认的 `wss://dashscope.aliyuncs.com/api-ws/v1/realtime`，需要通过 `workspace_id` 或 `base_url` 指向业务空间域名。
+
+## Audio Live {id="audio-live"}
+
+`QwenAudioLive` 接入[千问 Qwen-Audio-Live](https://platform.qianwenai.com/docs/developer-guides/speech/qwen-audio-live)。它是 LiveKit 的 duplex 模型，可以直接传给 `AgentSession`。上行音频是 16 kHz PCM16，下行音频是 24 kHz PCM16。
+
+```python
+from livekit.agents import Agent, AgentSession
+from livekit.plugins import aliyun
+
+session = AgentSession(
+    llm=aliyun.QwenAudioLive(voice="yunshu", delegation="client"),
+)
+```
+
+`delegation="client"` 时，前台把业务任务交给应用。`Agent.duplex_session` 收到 `delegation_created` 后，用 `append_commentary` 回传可播报的结果，用 `append_thinking` 回传不需要朗读的进度。`delegation="responses"` 时，平台调用 `responses_options` 里的后台模型。用 `QwenAudioLiveResponses(tools=...)` 配置平台支持的后台工具。
+
+两种模式下，Agent 的 `@function_tool` 都注册到 `session.tools`。例如，天气查询函数由前台模型调用，在应用进程内执行，再按 `call_id` 回传结果供前台播报。
+
+仓库示例 `examples/aliyun_qwen_audio_live.py` 将天气和库存查询通过 Client 模式交给应用。每个任务由应用进程内独立的后台 `AgentSession` 执行。后台会话使用 DashScope 文本模型选择本地演示工具，执行查询后按原 `delegation_id` 回传结果供前台播报。用 `TASK_LLM_MODEL` 指定文本模型，默认 `qwen-flash`。
 
 ## 模型与音色 {id="voices"}
 

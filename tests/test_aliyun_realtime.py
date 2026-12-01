@@ -13,15 +13,14 @@ from livekit import rtc
 
 from livekit.agents import function_tool, llm
 from livekit.agents.types import APIConnectOptions
+from livekit.plugins import aliyun
 from livekit.plugins.aliyun import realtime as aliyun_realtime
 from livekit.plugins.aliyun.realtime import (
     ClonedVoiceId,
-    DEFAULT_MODEL,
     QwenAudioRealtime,
     QwenAudioTurnDetection,
     QwenOmniRealtime,
     QwenOmniTurnDetection,
-    RealtimeModel,
     RealtimeSession,
     _build_say_instruction,
     _estimate_response_cost_cny,
@@ -30,9 +29,7 @@ from livekit.plugins.aliyun.realtime import (
     _qwen_item_to_livekit_item,
 )
 
-pytestmark = pytest.mark.filterwarnings(
-    "ignore:aliyun.RealtimeModel is deprecated:DeprecationWarning"
-)
+from livekit.plugins.aliyun.realtime.qwen_audio_realtime import DEFAULT_MODEL
 
 
 class _FakeWebSocket:
@@ -111,7 +108,7 @@ def test_process_base_url_preserves_query_and_sets_model() -> None:
 
 
 def test_model_defaults_and_workspace_url() -> None:
-    model = RealtimeModel(api_key="test", workspace_id="ws-id")
+    model = QwenAudioRealtime(api_key="test", workspace_id="ws-id")
 
     assert model.model == DEFAULT_MODEL
     assert model.capabilities.audio_output is True
@@ -127,11 +124,11 @@ def test_model_defaults_and_workspace_url() -> None:
 
 def test_model_rejects_audio_only_modality() -> None:
     with pytest.raises(ValueError, match="modalities"):
-        RealtimeModel(api_key="test", modalities=["audio"])
+        QwenAudioRealtime(api_key="test", modalities=["audio"])
 
 
 def test_text_only_model_does_not_advertise_say() -> None:
-    model = RealtimeModel(api_key="test", modalities=["text"])
+    model = QwenAudioRealtime(api_key="test", modalities=["text"])
     assert model.capabilities.supports_say is False
 
 
@@ -146,25 +143,25 @@ def test_text_only_model_does_not_advertise_say() -> None:
     ],
 )
 def test_model_accepts_every_builtin_voice(voice: str) -> None:
-    model = RealtimeModel(api_key="test", voice=voice)  # type: ignore[arg-type]
+    model = QwenAudioRealtime(api_key="test", voice=voice)  # type: ignore[arg-type]
     assert model._opts.voice == voice
 
 
 def test_model_accepts_matching_cloned_voice() -> None:
     voice = ClonedVoiceId("qwen-audio-3.0-realtime-plus-myvoice-0123456789")
-    model = RealtimeModel(api_key="test", voice=voice)
+    model = QwenAudioRealtime(api_key="test", voice=voice)
     assert model._opts.voice == voice
 
 
 def test_model_rejects_unknown_model() -> None:
     with pytest.raises(ValueError, match="unsupported Qwen Audio Realtime model"):
-        RealtimeModel(api_key="test", model="qwen-audio-realtime")  # type: ignore[arg-type]
+        QwenAudioRealtime(api_key="test", model="qwen-audio-realtime")  # type: ignore[arg-type]
 
 
 def test_model_rejects_cloned_voice_from_another_model() -> None:
     voice = ClonedVoiceId("qwen-audio-3.0-realtime-flash-myvoice-0123456789")
     with pytest.raises(ValueError, match="target_model"):
-        RealtimeModel(
+        QwenAudioRealtime(
             api_key="test",
             model="qwen-audio-3.0-realtime-plus",
             voice=voice,
@@ -183,7 +180,7 @@ def test_model_rejects_cloned_voice_from_another_model() -> None:
     ],
 )
 def test_model_accepts_3_1_system_voices(model: str, voice: str) -> None:
-    realtime_model = RealtimeModel(api_key="test", model=model, voice=voice)  # type: ignore[arg-type]
+    realtime_model = QwenAudioRealtime(api_key="test", model=model, voice=voice)  # type: ignore[arg-type]
     assert realtime_model._opts.voice == voice
 
 
@@ -192,14 +189,14 @@ def test_model_accepts_3_1_system_voices(model: str, voice: str) -> None:
     ["qwen-audio-3.1-realtime-plus", "qwen-audio-3.1-realtime-flash"],
 )
 def test_audio_31_defaults_to_v31_voice_and_server_vad(model: str) -> None:
-    realtime_model = RealtimeModel(api_key="test", model=model)  # type: ignore[arg-type]
+    realtime_model = QwenAudioRealtime(api_key="test", model=model)  # type: ignore[arg-type]
 
     assert realtime_model._opts.voice == "longanqian_v3.1"
     assert realtime_model._opts.turn_detection == {"type": "server_vad"}
 
 
 def test_audio_30_defaults_to_server_vad() -> None:
-    model = RealtimeModel(api_key="test")
+    model = QwenAudioRealtime(api_key="test")
 
     assert model._opts.voice == "longanqian"
     assert model._opts.turn_detection == {"type": "server_vad"}
@@ -207,7 +204,7 @@ def test_audio_30_defaults_to_server_vad() -> None:
 
 def test_omni_model_rejects_smart_turn_v2() -> None:
     with pytest.raises(ValueError, match="smart_turn_v2"):
-        RealtimeModel(
+        QwenOmniRealtime(
             api_key="test",
             model="qwen3.5-omni-flash-realtime",
             turn_detection={"type": "smart_turn_v2"},
@@ -216,7 +213,7 @@ def test_omni_model_rejects_smart_turn_v2() -> None:
 
 def test_model_rejects_3_0_voice_on_3_1_model() -> None:
     with pytest.raises(ValueError, match="same model generation"):
-        RealtimeModel(
+        QwenAudioRealtime(
             api_key="test",
             model="qwen-audio-3.1-realtime-flash",
             voice="longanqian",  # type: ignore[arg-type]
@@ -225,7 +222,7 @@ def test_model_rejects_3_0_voice_on_3_1_model() -> None:
 
 def test_model_rejects_3_1_voice_on_3_0_model() -> None:
     with pytest.raises(ValueError, match="same model generation"):
-        RealtimeModel(
+        QwenAudioRealtime(
             api_key="test",
             model="qwen-audio-3.0-realtime-plus",
             voice="longanqian_v3.1",  # type: ignore[arg-type]
@@ -233,7 +230,7 @@ def test_model_rejects_3_1_voice_on_3_0_model() -> None:
 
 
 def test_omni_model_defaults_to_tina_and_server_vad() -> None:
-    model = RealtimeModel(api_key="test", model="qwen3.5-omni-flash-realtime")
+    model = QwenOmniRealtime(api_key="test", model="qwen3.5-omni-flash-realtime")
 
     assert model._opts.voice == "Tina"
     assert model._opts.turn_detection == {"type": "server_vad"}
@@ -241,7 +238,7 @@ def test_omni_model_defaults_to_tina_and_server_vad() -> None:
 
 @pytest.mark.asyncio
 async def test_omni_session_update_uses_nested_audio_config() -> None:
-    model = RealtimeModel(
+    model = QwenOmniRealtime(
         api_key="test",
         model="qwen3.8-omni-flash-realtime",
         voice="longanlingxin",
@@ -265,7 +262,7 @@ async def test_omni_session_update_uses_nested_audio_config() -> None:
 
 def test_omni_model_rejects_smart_turn() -> None:
     with pytest.raises(ValueError, match="smart_turn"):
-        RealtimeModel(
+        QwenOmniRealtime(
             api_key="test",
             model="qwen3.5-omni-plus-realtime",
             turn_detection={"type": "smart_turn"},
@@ -274,7 +271,7 @@ def test_omni_model_rejects_smart_turn() -> None:
 
 def test_audio_model_rejects_omni_voice() -> None:
     with pytest.raises(ValueError, match="unsupported voice"):
-        RealtimeModel(api_key="test", voice="Tina")
+        QwenAudioRealtime(api_key="test", voice="Tina")
 
 
 @pytest.mark.asyncio
@@ -283,7 +280,7 @@ async def test_omni_video_requires_audio_and_is_throttled(
 ) -> None:
     from livekit import rtc
 
-    model = RealtimeModel(
+    model = QwenOmniRealtime(
         api_key="test",
         model="qwen3.5-omni-flash-realtime",
         http_session=_FakeHTTPSession(_FakeWebSocket()),  # type: ignore[arg-type]
@@ -317,7 +314,7 @@ async def test_omni_video_requires_audio_and_is_throttled(
 async def test_audio_model_ignores_video(monkeypatch: pytest.MonkeyPatch) -> None:
     from livekit import rtc
 
-    model = RealtimeModel(
+    model = QwenAudioRealtime(
         api_key="test",
         http_session=_FakeHTTPSession(_FakeWebSocket()),  # type: ignore[arg-type]
     )
@@ -400,7 +397,7 @@ def test_replay_skips_empty_transcript_assistant_items() -> None:
     # 3.1 rejects replaying it ("must have non-empty 'content'").
 
     async def run() -> list[dict]:
-        model = RealtimeModel(api_key="test")
+        model = QwenAudioRealtime(api_key="test")
         session = model.session()
         try:
             ctx = session.chat_ctx.copy()
@@ -421,7 +418,7 @@ def test_replay_skips_empty_transcript_assistant_items() -> None:
 @pytest.mark.asyncio
 async def test_chat_context_replaces_changed_ids_before_creating_successors() -> None:
     ws = _FakeWebSocket()
-    model = RealtimeModel(api_key="test", http_session=_FakeHTTPSession(ws))  # type: ignore[arg-type]
+    model = QwenAudioRealtime(api_key="test", http_session=_FakeHTTPSession(ws))  # type: ignore[arg-type]
     session = model.session()
     try:
         await _initialize_qwen_session(ws, session)
@@ -473,7 +470,7 @@ async def test_chat_context_replaces_changed_ids_before_creating_successors() ->
 
 @pytest.mark.asyncio
 async def test_initial_generation_instruction_becomes_qwen_user_message() -> None:
-    model = RealtimeModel(
+    model = QwenAudioRealtime(
         api_key="test",
         http_session=_FakeHTTPSession(_FakeWebSocket()),  # type: ignore[arg-type]
     )
@@ -493,7 +490,7 @@ async def test_initial_generation_instruction_becomes_qwen_user_message() -> Non
 
 @pytest.mark.asyncio
 async def test_session_can_disable_server_turn_detection() -> None:
-    model = RealtimeModel(
+    model = QwenAudioRealtime(
         api_key="test",
         turn_detection=aliyun_realtime.ServerVadOptions(
             type="server_vad",
@@ -511,7 +508,7 @@ async def test_session_can_disable_server_turn_detection() -> None:
 
 @pytest.mark.asyncio
 async def test_later_generation_instruction_remains_system_message() -> None:
-    model = RealtimeModel(
+    model = QwenAudioRealtime(
         api_key="test",
         http_session=_FakeHTTPSession(_FakeWebSocket()),  # type: ignore[arg-type]
     )
@@ -541,7 +538,7 @@ def test_say_instruction_preserves_instruction_like_text_as_json_data() -> None:
 
 @pytest.mark.asyncio
 async def test_say_uses_instruction_driven_qwen_generation() -> None:
-    model = RealtimeModel(
+    model = QwenAudioRealtime(
         api_key="test",
         http_session=_FakeHTTPSession(_FakeWebSocket()),  # type: ignore[arg-type]
     )
@@ -562,7 +559,7 @@ async def test_say_uses_instruction_driven_qwen_generation() -> None:
 
 @pytest.mark.asyncio
 async def test_say_collects_async_text_stream_before_generation() -> None:
-    model = RealtimeModel(
+    model = QwenAudioRealtime(
         api_key="test",
         http_session=_FakeHTTPSession(_FakeWebSocket()),  # type: ignore[arg-type]
     )
@@ -587,7 +584,7 @@ async def test_say_collects_async_text_stream_before_generation() -> None:
 
 @pytest.mark.asyncio
 async def test_say_rejects_empty_text() -> None:
-    model = RealtimeModel(
+    model = QwenAudioRealtime(
         api_key="test",
         http_session=_FakeHTTPSession(_FakeWebSocket()),  # type: ignore[arg-type]
     )
@@ -603,7 +600,7 @@ async def test_say_rejects_empty_text() -> None:
 @pytest.mark.asyncio
 async def test_session_waits_for_qwen_initialization_before_sending() -> None:
     ws = _FakeWebSocket()
-    model = RealtimeModel(
+    model = QwenAudioRealtime(
         api_key="test",
         http_session=_FakeHTTPSession(ws),  # type: ignore[arg-type]
     )
@@ -653,7 +650,7 @@ async def test_provider_error_logs_details_and_fails_pending_generation(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     ws = _FakeWebSocket()
-    model = RealtimeModel(
+    model = QwenAudioRealtime(
         api_key="test",
         http_session=_FakeHTTPSession(ws),  # type: ignore[arg-type]
     )
@@ -696,7 +693,7 @@ async def test_websocket_close_logs_code_reason_and_retry_context(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     ws = _FakeWebSocket()
-    model = RealtimeModel(
+    model = QwenAudioRealtime(
         api_key="test",
         conn_options=APIConnectOptions(max_retry=0),
         http_session=_FakeHTTPSession(ws),  # type: ignore[arg-type]
@@ -740,7 +737,7 @@ async def test_websocket_close_logs_code_reason_and_retry_context(
 
 @pytest.mark.asyncio
 async def test_smart_turn_marks_invalid_stopped_turns_as_not_transcribed() -> None:
-    model = RealtimeModel(
+    model = QwenAudioRealtime(
         api_key="test",
         turn_detection={"type": "smart_turn"},
         http_session=_FakeHTTPSession(_FakeWebSocket()),  # type: ignore[arg-type]
@@ -773,7 +770,7 @@ async def test_smart_turn_marks_invalid_stopped_turns_as_not_transcribed() -> No
 
 @pytest.mark.asyncio
 async def test_speech_started_closes_active_response_and_ignores_late_events() -> None:
-    model = RealtimeModel(
+    model = QwenAudioRealtime(
         api_key="test",
         http_session=_FakeHTTPSession(_FakeWebSocket()),  # type: ignore[arg-type]
     )
@@ -855,7 +852,7 @@ async def test_speech_started_closes_active_response_and_ignores_late_events() -
 
 @pytest.mark.asyncio
 async def test_late_output_after_response_done_is_ignored() -> None:
-    model = RealtimeModel(
+    model = QwenAudioRealtime(
         api_key="test",
         http_session=_FakeHTTPSession(_FakeWebSocket()),  # type: ignore[arg-type]
     )
@@ -890,7 +887,7 @@ async def test_late_output_after_response_done_is_ignored() -> None:
 
 @pytest.mark.asyncio
 async def test_stale_output_is_not_attached_to_new_response() -> None:
-    model = RealtimeModel(
+    model = QwenAudioRealtime(
         api_key="test",
         http_session=_FakeHTTPSession(_FakeWebSocket()),  # type: ignore[arg-type]
     )
@@ -933,7 +930,7 @@ async def test_stale_output_is_not_attached_to_new_response() -> None:
 @pytest.mark.asyncio
 async def test_response_create_waits_for_valid_smart_turn_response_done() -> None:
     ws = _FakeWebSocket()
-    model = RealtimeModel(
+    model = QwenAudioRealtime(
         api_key="test",
         turn_detection={"type": "smart_turn"},
         http_session=_FakeHTTPSession(ws),  # type: ignore[arg-type]
@@ -987,7 +984,7 @@ async def test_response_create_waits_for_valid_smart_turn_response_done() -> Non
 @pytest.mark.asyncio
 async def test_invalid_smart_turn_releases_queued_response_create() -> None:
     ws = _FakeWebSocket()
-    model = RealtimeModel(
+    model = QwenAudioRealtime(
         api_key="test",
         turn_detection={"type": "smart_turn"},
         http_session=_FakeHTTPSession(ws),  # type: ignore[arg-type]
@@ -1023,7 +1020,7 @@ async def test_invalid_smart_turn_releases_queued_response_create() -> None:
 @pytest.mark.asyncio
 async def test_user_speaking_response_create_error_is_requeued() -> None:
     ws = _FakeWebSocket()
-    model = RealtimeModel(
+    model = QwenAudioRealtime(
         api_key="test",
         http_session=_FakeHTTPSession(ws),  # type: ignore[arg-type]
     )
@@ -1090,7 +1087,7 @@ async def test_response_create_timeout_starts_only_after_dispatch(
         aliyun_realtime._base, "_RESPONSE_CREATE_TIMEOUT", 0.01
     )
     ws = _FakeWebSocket()
-    model = RealtimeModel(
+    model = QwenAudioRealtime(
         api_key="test",
         turn_detection={"type": "smart_turn"},
         http_session=_FakeHTTPSession(ws),  # type: ignore[arg-type]
@@ -1153,7 +1150,7 @@ def test_chat_item_conversion_round_trip() -> None:
 async def test_session_maps_qwen_audio_and_function_events() -> None:
     ws = _FakeWebSocket()
     http_session = _FakeHTTPSession(ws)
-    model = RealtimeModel(api_key="test", http_session=http_session)  # type: ignore[arg-type]
+    model = QwenAudioRealtime(api_key="test", http_session=http_session)  # type: ignore[arg-type]
     session = model.session()
     generations: list[llm.GenerationCreatedEvent] = []
     session.on("generation_created", generations.append)
@@ -1228,7 +1225,7 @@ async def test_session_maps_qwen_audio_and_function_events() -> None:
 async def test_response_done_logs_response_and_session_cost(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    model = RealtimeModel(
+    model = QwenAudioRealtime(
         api_key="test",
         http_session=_FakeHTTPSession(_FakeWebSocket()),  # type: ignore[arg-type]
     )
@@ -1295,7 +1292,7 @@ async def test_tools_use_qwen_function_schema() -> None:
         return city
 
     ws = _FakeWebSocket()
-    model = RealtimeModel(
+    model = QwenAudioRealtime(
         api_key="test",
         http_session=_FakeHTTPSession(ws),  # type: ignore[arg-type]
     )
@@ -1309,12 +1306,10 @@ async def test_tools_use_qwen_function_schema() -> None:
     await model.aclose()
 
 
-def test_realtime_model_warns_that_it_will_be_removed() -> None:
-    with pytest.warns(DeprecationWarning, match="will be removed"):
-        model = RealtimeModel(api_key="test")
-
-    assert model.model == DEFAULT_MODEL
-    assert model._opts.voice == "longanqian"
+def test_realtime_model_is_no_longer_exported() -> None:
+    for module in (aliyun, aliyun_realtime):
+        assert not hasattr(module, "RealtimeModel")
+        assert "RealtimeModel" not in module.__all__
 
 
 def test_turn_detection_builders_match_each_model() -> None:
@@ -1389,8 +1384,8 @@ def _appended_pcm(events: list[dict]) -> bytes:
     )
 
 
-async def _open_session(**kwargs: object) -> tuple[RealtimeModel, RealtimeSession, list[dict]]:
-    model = RealtimeModel(
+async def _open_session(**kwargs: object) -> tuple[QwenAudioRealtime, RealtimeSession, list[dict]]:
+    model = QwenAudioRealtime(
         api_key="test",
         http_session=_FakeHTTPSession(_FakeWebSocket()),  # type: ignore[arg-type]
         **kwargs,  # type: ignore[arg-type]
@@ -1401,13 +1396,14 @@ async def _open_session(**kwargs: object) -> tuple[RealtimeModel, RealtimeSessio
     return model, session, sent
 
 
-async def _open_manual_session(**kwargs: object):
+async def _open_manual_session(
+    model_type: type[QwenAudioRealtime] | type[QwenOmniRealtime] = QwenAudioRealtime,
+):
     ws = _FakeWebSocket()
-    model = RealtimeModel(
+    model = model_type(
         api_key="test",
         turn_detection=None,
         http_session=_FakeHTTPSession(ws),  # type: ignore[arg-type]
-        **kwargs,  # type: ignore[arg-type]
     )
     session = model.session()
     await _initialize_qwen_session(ws, session)
@@ -1588,7 +1584,7 @@ async def test_manual_mode_replays_snapshot_after_reconnect(monkeypatch, disconn
 
     monkeypatch.setattr(http, "ws_connect", ws_connect)
     monkeypatch.setattr(APIConnectOptions, "_interval_for_retry", lambda *_args: 0)
-    model = RealtimeModel(api_key="test", turn_detection=None, http_session=http)  # type: ignore[arg-type]
+    model = QwenAudioRealtime(api_key="test", turn_detection=None, http_session=http)  # type: ignore[arg-type]
     session = model.session()
     try:
         await _initialize_qwen_session(first_ws, session)
@@ -1651,7 +1647,7 @@ async def test_server_vad_still_appends_every_audio_chunk() -> None:
 
 @pytest.mark.asyncio
 async def test_manual_omni_images_are_sent_after_audio_on_commit() -> None:
-    model, session, ws = await _open_manual_session(model="qwen3.5-omni-flash-realtime")
+    model, session, ws = await _open_manual_session(QwenOmniRealtime)
     try:
         frame = rtc.VideoFrame(64, 64, rtc.VideoBufferType.RGB24, bytes(64 * 64 * 3))
         session.push_video(frame)

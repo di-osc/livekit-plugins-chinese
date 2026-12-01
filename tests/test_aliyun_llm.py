@@ -1,5 +1,3 @@
-import sys
-
 from livekit.agents.llm.chat_context import (
     AgentConfigUpdate,
     AgentHandoff,
@@ -31,6 +29,4 @@ def test_to_chat_ctx_ignores_livekit_internal_items() -> None:
 def test_llm_materializes_openai_chat_client_on_init() -> None:
     plugin = LLM(api_key="test")
 
-    assert isinstance(plugin._client.chat, AsyncChat)
-    assert "openai.resources.chat" in sys.modules
-    assert "openai.types.beta.realtime.input_audio_buffer_cleared_event" in sys.modules
+    assert isinstance(vars(plugin._client).get("chat"), AsyncChat)
