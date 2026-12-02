@@ -39,6 +39,7 @@ uv run examples/aliyun_pipeline.py console
 uv run examples/aliyun_qwen_audio_realtime.py console
 uv run examples/aliyun_qwen_omini_realtime.py console
 uv run examples/volcengine_realtime.py console
+uv run --all-packages --with 'livekit-plugins-silero>=1.9.0,<1.10' examples/duplexjev_detectors.py console
 ```
 
 ## 插件列表
