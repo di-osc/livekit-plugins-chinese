@@ -45,7 +45,7 @@ from .client import (
     wav16k,
 )
 from .log import logger
-from .turn_detector import TurnDetector
+from .turn_detector import TurnDetector, _ClassifiedTurnEvent
 
 # The hosted gateway is one shot and often takes 2–3 s. Ask after a short
 # overlap, then again once a second, instead of polling every 100 ms.
@@ -571,14 +571,52 @@ class _SessionBinding:
 class _InterruptionConfig:
     detector: InterruptionDetector | None
     preserve_backchannel_audio: bool
+    skip_reply_on_backchannel: bool
 
 
 class _DuplexJevInterruptionOptions(InterruptionOptions):
     _duplexjev: _InterruptionConfig
 
 
+@dataclass
+class _StandaloneAudio:
+    session: llm.RealtimeSession | None
+    vad_input: object
+    origin: float
+    processed: float = 0.0
+    sample_index: int = 0
+    valid: bool = True
+    start: float | None = None
+    end: float | None = None
+    playout_end: float | None = None
+
+    def observe(self, ev: vad.VADEvent) -> None:
+        if not self.valid:
+            return
+        if ev.type == vad.VADEventType.INFERENCE_DONE:
+            if ev.samples_index <= self.sample_index or not ev.frames:
+                self.valid = False
+                return
+            self.sample_index = ev.samples_index
+            self.processed += sum(frame.duration for frame in ev.frames)
+        elif ev.samples_index != self.sample_index or self.sample_index == 0:
+            self.valid = False
+        elif ev.type == vad.VADEventType.START_OF_SPEECH:
+            if self.start is None:
+                self.start = self.origin + max(0.0, self.processed - ev.speech_duration)
+            self.end = None
+        elif ev.type == vad.VADEventType.END_OF_SPEECH:
+            self.end = self.origin + self.processed - ev.silence_duration
+
+    def reset_turn(self) -> None:
+        self.start = self.end = None
+
+
 _detector: InterruptionDetector | None = None
 _session_bindings: WeakKeyDictionary[AgentSession, _SessionBinding] = (
+    WeakKeyDictionary()
+)
+_standalone_audio: WeakKeyDictionary[AudioRecognition, _StandaloneAudio] = (
     WeakKeyDictionary()
 )
 _original_resolver = AgentActivity._resolve_interruption_detection
@@ -590,6 +628,9 @@ _original_on_backchannel_confirmed = getattr(
 _original_on_end_of_turn = getattr(AgentActivity, "on_end_of_turn", None)
 _original_run_eou = getattr(AudioRecognition, "_run_eou_detection", None)
 _original_clear_user_turn = getattr(AudioRecognition, "_clear_user_turn", None)
+_original_push_audio = AudioRecognition._push_audio
+_original_on_vad_event = AudioRecognition._on_vad_event
+_original_on_end_of_agent_speech = AudioRecognition._on_end_of_agent_speech
 _preservation_hooks_available = all(
     callable(hook)
     for hook in (
@@ -607,19 +648,30 @@ def interruption_options(
     *,
     detector: InterruptionDetector | None = None,
     preserve_backchannel_audio: bool = False,
+    skip_reply_on_backchannel: bool = False,
     **options: Any,
 ) -> InterruptionOptions:
     """Configure DuplexJev under ``AgentSession.turn_handling["interruption"]``.
 
     By default the detector shares the session's DuplexJev TurnDetector, or uses
     the default gateway if the session has another turn detector. Extra keywords
-    are LiveKit interruption options. Audio preservation is opt-in.
+    are LiveKit interruption options. Audio preservation is opt-in. Set
+    ``skip_reply_on_backchannel`` to discard standalone user backchannels
+    before committing audio in client-controlled realtime sessions.
     """
     _install_hooks(preserve_backchannel_audio)
+    if skip_reply_on_backchannel:
+        AgentActivity.on_end_of_turn = _on_end_of_turn  # type: ignore[method-assign]
+        AudioRecognition._clear_user_turn = _clear_user_turn  # type: ignore[method-assign]
+        AudioRecognition._push_audio = _push_audio  # type: ignore[method-assign]
+        AudioRecognition._on_vad_event = _on_vad_event  # type: ignore[method-assign]
+        AudioRecognition._on_end_of_agent_speech = _on_end_of_agent_speech  # type: ignore[method-assign]
     # LiveKit 1.9 preserves provider-specific keys when it applies defaults.
     return _DuplexJevInterruptionOptions(
         **options,
-        _duplexjev=_InterruptionConfig(detector, preserve_backchannel_audio),
+        _duplexjev=_InterruptionConfig(
+            detector, preserve_backchannel_audio, skip_reply_on_backchannel
+        ),
     )
 
 
@@ -807,8 +859,123 @@ def _on_backchannel_confirmed(self: AgentActivity) -> None:
         _original_on_backchannel_confirmed(self)
 
 
+def _skip_standalone_enabled(session: AgentSession) -> bool:
+    config = session.options.interruption.get("_duplexjev")
+    return isinstance(config, _InterruptionConfig) and config.skip_reply_on_backchannel
+
+
+def _push_audio(
+    self: AudioRecognition,
+    frame: rtc.AudioFrame,
+    *,
+    stt_frame: rtc.AudioFrame | None = None,
+) -> None:
+    channel = self._vad_ch
+    if channel is not None and _skip_standalone_enabled(self._session):
+        if isinstance(activity := self._hooks, AgentActivity):
+            session = activity._rt_session
+            audio = _standalone_audio.get(self)
+            if audio is None or audio.vad_input is not channel:
+                position = getattr(session, "audio_input_position", None)
+                # LiveKit sends the same frame to realtime just before VAD.
+                # An unknown stream origin cannot be recovered midstream.
+                origin = (
+                    max(0.0, position - frame.duration)
+                    if isinstance(position, float)
+                    else 0.0
+                )
+                _standalone_audio[self] = _StandaloneAudio(
+                    session, channel, origin, valid=isinstance(position, float)
+                )
+            elif audio.session is not session:
+                audio.valid = False
+    _original_push_audio(self, frame, stt_frame=stt_frame)
+
+
+async def _on_vad_event(self: AudioRecognition, ev: vad.VADEvent) -> None:
+    audio = _standalone_audio.get(self)
+    if audio is not None and audio.vad_input is self._vad_ch:
+        audio.observe(ev)
+    await _original_on_vad_event(self, ev)
+
+
+def _on_end_of_agent_speech(self: AudioRecognition, *, ended_at: float) -> None:
+    audio = _standalone_audio.get(self)
+    if audio is not None and self._agent_speaking:
+        position = getattr(audio.session, "audio_input_position", None)
+        if isinstance(position, float):
+            audio.playout_end = position
+        else:
+            audio.valid = False
+    _original_on_end_of_agent_speech(self, ended_at=ended_at)
+
+
+def _standalone_backchannel(
+    activity: AgentActivity, info: _EndOfTurnInfo
+) -> _ClassifiedTurnEvent | None:
+    recognition = activity._audio_recognition
+    if (
+        not _skip_standalone_enabled(activity._session)
+        or activity._rt_session is None
+        or activity._rt_turn_detection_enabled
+        or activity._scheduling_paused
+        or activity._new_turns_blocked
+        or info.skip_reply
+        or info.backchannel_over_agent
+        or info.completion is not None
+        or recognition is None
+        or recognition._closing.is_set()
+        or recognition._overlap_in_current_turn
+        or recognition._agent_speaking
+        or recognition._speaking
+        or recognition._end_of_turn_task is not asyncio.current_task()
+    ):
+        return None
+    # Resumed speech, timeout and turn completion invalidate this future.
+    # Fallback events do not carry a classification.
+    prediction = recognition._turn_detector_prediction_fut
+    if (
+        prediction is None
+        or not prediction.done()
+        or prediction.cancelled()
+        or prediction.exception() is not None
+    ):
+        return None
+    event = prediction.result()
+    if isinstance(event, _ClassifiedTurnEvent) and event.turn_class == "backchannel":
+        return event
+    return None
+
+
+def _discard_standalone_audio(
+    recognition: AudioRecognition, session: llm.RealtimeSession
+) -> bool:
+    audio = _standalone_audio.get(recognition)
+    if (
+        audio is None
+        or audio.session is not session
+        or audio.vad_input is not recognition._vad_ch
+        or not audio.valid
+        or audio.start is None
+        or audio.end is None
+        or (audio.playout_end is not None and audio.start < audio.playout_end)
+    ):
+        return False
+    discard = getattr(session, "discard_audio_range", None)
+    return callable(discard) and discard(audio.start, audio.end)
+
+
+def _reset_standalone_turn(recognition: AudioRecognition | None) -> None:
+    if (
+        recognition is not None
+        and (audio := _standalone_audio.get(recognition)) is not None
+    ):
+        audio.reset_turn()
+
+
 def _on_end_of_turn(self: AgentActivity, info: _EndOfTurnInfo) -> bool:
-    detector = _preserving_detector(self._audio_recognition)
+    recognition = self._audio_recognition
+    detector = _preserving_detector(recognition)
     if detector is not None and (overlap := detector.overlap) is not None:
         detector.overlap = None
         if (
@@ -821,11 +988,28 @@ def _on_end_of_turn(self: AgentActivity, info: _EndOfTurnInfo) -> bool:
                 "DuplexJev overlap backchannel retained",
                 extra={"overlap_started_at": overlap.started_at},
             )
+            _reset_standalone_turn(recognition)
             return True
-    return _original_on_end_of_turn(self, info)
+    elif (
+        recognition is not None
+        and self._rt_session is not None
+        and (event := _standalone_backchannel(self, info)) is not None
+        and _discard_standalone_audio(recognition, self._rt_session)
+    ):
+        logger.info(
+            "duplexjev standalone backchannel skipped",
+            extra={"request_id": event.request_id, "turn_class": event.turn_class},
+        )
+        _reset_standalone_turn(recognition)
+        # Finish recognition locally without committing this turn to the model.
+        return True
+    completed = _original_on_end_of_turn(self, info)
+    _reset_standalone_turn(recognition)
+    return completed
 
 
 def _clear_user_turn(self: AudioRecognition) -> None:
+    _reset_standalone_turn(self)
     if (detector := _preserving_detector(self)) is not None:
         detector.overlap = None
         self._overlap_in_current_turn = False

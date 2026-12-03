@@ -1471,6 +1471,41 @@ async def test_manual_mode_streams_and_commits_without_uploading_twice() -> None
 
 
 @pytest.mark.asyncio
+async def test_discard_manual_audio_range_replays_retained_overlap_and_next_speech() -> None:
+    model, session, ws = await _open_manual_session()
+    try:
+        overlap = _pcm_tone(1, 3_200)
+        backchannel = _pcm_tone(2, 3_200)
+        silence = _pcm_tone(0, 4_000)
+        next_onset = _pcm_tone(3, 512)
+        for pcm in (overlap, backchannel, silence, next_onset):
+            session.push_audio(_audio_frame(pcm))
+        await _wait_until(lambda: len(_appended_pcm(_sent_event_details(ws))) >= 9_600)
+
+        assert session.audio_input_position == pytest.approx(0.682)
+        assert session.discard_audio_range(0.2, 0.4)
+        await _wait_until(lambda: _sent_event_types(ws)[-1] == "input_audio_buffer.clear")
+        replay_start = len(ws.sent)
+        await _qwen_event(ws, "input_audio_buffer.cleared")
+
+        next_speech = _pcm_tone(4, 3_200)
+        session.push_audio(_audio_frame(next_speech))
+        session.commit_audio()
+        await _wait_until(lambda: _sent_event_types(ws)[-1] == "input_audio_buffer.commit")
+        assert _appended_pcm(_sent_event_details(ws, replay_start)) == (
+            overlap + silence + next_onset + next_speech
+        )
+        assert _sent_event_types(ws).count("input_audio_buffer.clear") == 1
+        assert _sent_event_types(ws).count("input_audio_buffer.commit") == 1
+
+        await _qwen_event(ws, "input_audio_buffer.committed", item_id="item_next")
+        await _wait_until(lambda: session._pending_audio_commits == 0)
+    finally:
+        await session.aclose()
+        await model.aclose()
+
+
+@pytest.mark.asyncio
 async def test_manual_mode_replays_only_latest_30_seconds_after_clear() -> None:
     model, session, ws = await _open_manual_session()
     try:

@@ -60,7 +60,7 @@ class Assistant(Agent):
                 "可以简短告知正在查询，收到应用回传的结果后再用一句话播报。"
                 "不要自己猜测查询结果。"
             ),
-            llm=aliyun.QwenAudioLive(voice="yunshu", delegation="client"),
+            llm=aliyun.QwenAudioLive(voice="wulong", delegation="client"),
         )
         self._live: aliyun.QwenAudioLiveSession | None = None
         self._backend_llm = aliyun.LLM(model=os.getenv("TASK_LLM_MODEL", "qwen-flash"))

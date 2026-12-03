@@ -447,6 +447,7 @@ class _PendingResponseCreate:
 class _ManualAudioBuffer:
     pcm: bytearray = field(default_factory=bytearray)
     images: list[bytes] = field(default_factory=list)
+    excluded: list[tuple[int, int]] = field(default_factory=list)
     sent_bytes: int = 0
     replay: bool = False
     append_failed: bool = False
@@ -831,6 +832,9 @@ class RealtimeSession(
             dict[str, Any] | _AudioPreview | _AudioClear | _AudioCommit
         ] = utils.aio.Chan()
         self._input_resampler: rtc.AudioResampler | None = None
+        self._audio_input_position = 0.0
+        self._resampled_input_bytes = 0
+        self._audio_input_clock_valid = True
         self._audio_stream = self._new_input_audio_stream()
         self._manual_capture = _ManualAudioBuffer()
         self._remote_manual_audio: _ManualAudioBuffer | None = None
@@ -1090,8 +1094,10 @@ class RealtimeSession(
         30 seconds. If a frame would exceed that window, discard the remote
         preview and retain subsequent frames locally until commit.
         """
+        self._audio_input_position += frame.duration
         for resampled in self._resample_audio(frame):
             pcm = resampled.data.tobytes()
+            self._resampled_input_bytes += len(pcm)
             if self._manual_mode():
                 self._push_manual_audio(pcm)
                 continue
@@ -1127,15 +1133,48 @@ class RealtimeSession(
 
         if self._closing:
             return
-        if len(self._manual_capture.pcm) < _pcm_bytes(_MIN_COMMIT_AUDIO_S):
+        capture = self._manual_capture
+        if capture.excluded:
+            origin = self._resampled_input_bytes - len(capture.pcm)
+            for start, end in reversed(capture.excluded):
+                del capture.pcm[max(0, start - origin) : end - origin]
+            capture.excluded.clear()
+        if len(capture.pcm) < _pcm_bytes(_MIN_COMMIT_AUDIO_S):
             self.clear_audio()
             return
-        capture = self._manual_capture
         self._manual_capture = _ManualAudioBuffer()
         self._audio_stream = self._new_input_audio_stream()
         self._pending_audio_commits += 1
         self._refresh_response_create_ready()
         self._msg_ch.send_nowait(_AudioCommit(capture))
+
+    @property
+    def audio_input_position(self) -> float | None:
+        """Elapsed input audio in seconds, when manual audio can be edited."""
+        if self._manual_mode() and not self._closing and self._audio_input_clock_valid:
+            return self._audio_input_position
+        return None
+
+    def discard_audio_range(self, start: float, end: float) -> bool:
+        """Exclude an input interval from the next commit, preserving surrounding audio."""
+        position = self.audio_input_position
+        if position is None or not 0 <= start < end <= position:
+            return False
+
+        first = round(start * INPUT_SAMPLE_RATE) * _PCM16_BYTES
+        last = round(end * INPUT_SAMPLE_RATE) * _PCM16_BYTES
+        capture = self._manual_capture
+        origin = self._resampled_input_bytes - len(capture.pcm)
+        if not origin <= first < last <= self._resampled_input_bytes:
+            return False
+        if capture.excluded and first < capture.excluded[-1][1]:
+            return False
+
+        if not capture.excluded:
+            capture.replay = True
+            self._msg_ch.send_nowait(_AudioClear(capture))
+        capture.excluded.append((first, last))
+        return True
 
     def clear_audio(self) -> None:
         """Discard locally and remotely buffered, uncommitted manual-mode audio."""
@@ -1458,6 +1497,10 @@ class RealtimeSession(
         limit = _pcm_bytes(_MANUAL_AUDIO_LIMIT_S)
         if len(capture.pcm) > limit:
             _trim_pcm_front(capture.pcm, limit)
+            origin = self._resampled_input_bytes - len(capture.pcm)
+            capture.excluded = [
+                (start, end) for start, end in capture.excluded if end > origin
+            ]
             if not capture.replay:
                 capture.replay = True
                 self._msg_ch.send_nowait(_AudioClear(capture))
@@ -1484,6 +1527,7 @@ class RealtimeSession(
             self._input_resampler is not None
             and frame.sample_rate != self._input_resampler._input_rate
         ):
+            self._audio_input_clock_valid = False
             self._input_resampler = None
         if self._input_resampler is None and (
             frame.sample_rate != INPUT_SAMPLE_RATE or frame.num_channels != NUM_CHANNELS

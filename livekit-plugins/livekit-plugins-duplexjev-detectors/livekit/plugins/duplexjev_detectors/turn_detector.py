@@ -17,6 +17,7 @@ import base64
 import itertools
 import os
 import time
+from dataclasses import dataclass
 from typing import Any, Callable
 from uuid import uuid4
 
@@ -46,6 +47,12 @@ from .client import (
 )
 from .log import logger
 from .version import __version__
+
+
+@dataclass(kw_only=True)
+class _ClassifiedTurnEvent(TurnDetectionEvent):
+    turn_class: str
+    request_id: int
 
 
 class TurnDetector:
@@ -447,12 +454,14 @@ class TurnDetectorStream:
             extra["user_said"] = snippet(det.last_user_transcript)
         if server_ms is not None:
             extra["server_ms"] = server_ms
-        event = TurnDetectionEvent(
+        event = _ClassifiedTurnEvent(
             type="eot_prediction",
             end_of_turn_probability=p_finished,
             last_speaking_time=now,
             detection_delay=now - last_audio_at if last_audio_at is not None else None,
             inference_duration=inference_duration,
+            turn_class=turn_class,
+            request_id=request_id,
         )
         self._resolve(request_id, event, "predicted", **extra)
         if det._on_answers is not None:

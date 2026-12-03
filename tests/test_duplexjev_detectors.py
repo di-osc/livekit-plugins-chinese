@@ -25,6 +25,7 @@ from livekit.agents.inference.interruption import (
     _AgentSpeechStartedSentinel,
     _OverlapSpeechStartedSentinel,
 )
+from livekit.plugins import duplexjev_detectors
 from livekit.plugins.duplexjev_detectors import interruption
 from livekit.plugins.duplexjev_detectors.client import (
     BARGE_IN_QUESTION,
@@ -37,7 +38,10 @@ from livekit.plugins.duplexjev_detectors.client import (
 from livekit.plugins.duplexjev_detectors.interruption import (
     _resolve_interruption_detection,
 )
-from livekit.plugins.duplexjev_detectors.turn_detector import TURN_QUESTION
+from livekit.plugins.duplexjev_detectors.turn_detector import (
+    TURN_QUESTION,
+    _ClassifiedTurnEvent,
+)
 
 
 def _pcm(seconds: float, amplitude: int = 8000) -> rtc.AudioFrame:
@@ -124,6 +128,7 @@ def test_invalid_gateway_probability(probability: object) -> None:
 def restore_resolver(monkeypatch):
     monkeypatch.setattr(interruption, "_detector", None)
     monkeypatch.setattr(interruption, "_session_bindings", WeakKeyDictionary())
+    monkeypatch.setattr(interruption, "_standalone_audio", WeakKeyDictionary())
     for cls, names in (
         (
             AgentActivity,
@@ -135,7 +140,16 @@ def restore_resolver(monkeypatch):
                 "on_end_of_turn",
             ),
         ),
-        (AudioRecognition, ("_run_eou_detection", "_clear_user_turn")),
+        (
+            AudioRecognition,
+            (
+                "_run_eou_detection",
+                "_clear_user_turn",
+                "_push_audio",
+                "_on_vad_event",
+                "_on_end_of_agent_speech",
+            ),
+        ),
     ):
         for name in names:
             monkeypatch.setattr(cls, name, getattr(cls, name))
@@ -599,10 +613,14 @@ async def test_session_installation_does_not_replace_the_process_default(
 
 
 def _realtime_activity(
-    *, timeout: float = 1.0, preserve: bool = True, mode: str = "vad"
+    *,
+    timeout: float = 1.0,
+    preserve: bool = True,
+    mode: str = "vad",
+    skip_backchannel: bool = False,
+    turn: duplexjev_detectors.TurnDetector | None = None,
+    interruption_mode: str | None = None,
 ):
-    from livekit.plugins import duplexjev_detectors
-
     model = llm.RealtimeModel(
         capabilities=llm.RealtimeCapabilities(
             message_truncation=True,
@@ -614,7 +632,7 @@ def _realtime_activity(
         )
     )
     vad_model = SimpleNamespace(capabilities=vad.VADCapabilities(update_interval=0.02))
-    turn = duplexjev_detectors.TurnDetector(prediction_timeout=timeout)
+    turn = turn or duplexjev_detectors.TurnDetector(prediction_timeout=timeout)
     detector = duplexjev_detectors.InterruptionDetector(turn)
     session = AgentSession(
         llm=model,
@@ -625,8 +643,10 @@ def _realtime_activity(
             "interruption": duplexjev_detectors.interruption_options(
                 detector=detector,
                 preserve_backchannel_audio=preserve,
+                skip_reply_on_backchannel=skip_backchannel,
                 backchannel_boundary=(0.0, 0.0),
                 resume_false_interruption=False,
+                **({"mode": interruption_mode} if interruption_mode else {}),
             ),
         },
     )
@@ -678,6 +698,231 @@ async def _finish_eou(activity: AgentActivity, recognition: AudioRecognition) ->
         await asyncio.wait_for(
             asyncio.shield(activity._user_turn_completed_atask), timeout=1
         )
+
+
+def _use_editable_audio(activity: AgentActivity, recognition: AudioRecognition) -> None:
+    recognition._vad_ch = utils.aio.Chan()
+    session = activity._rt_session
+    session.audio_input_position = 0.0
+    session.discard_audio_range.return_value = True
+
+    def push(frame: rtc.AudioFrame) -> None:
+        session.audio_input_position += frame.duration
+
+    session.push_audio.side_effect = push
+
+
+def _push_realtime_audio(
+    activity: AgentActivity, recognition: AudioRecognition, frame: rtc.AudioFrame
+) -> None:
+    activity._rt_session.push_audio(frame)
+    recognition._push_audio(frame)
+
+
+async def _advance_vad(
+    recognition: AudioRecognition,
+    frame: rtc.AudioFrame,
+    *,
+    sample_index: int,
+    event_type: vad.VADEventType,
+) -> None:
+    inference = _vad_event(vad.VADEventType.INFERENCE_DONE)
+    inference.samples_index = sample_index
+    inference.frames = [frame]
+    await recognition._on_vad_event(inference)
+    event = _vad_event(event_type)
+    event.samples_index = sample_index
+    if event_type == vad.VADEventType.START_OF_SPEECH:
+        event.speech_duration = frame.duration
+    else:
+        event.silence_duration = frame.duration
+    await recognition._on_vad_event(event)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("preserve", [True, False])
+@pytest.mark.parametrize(
+    "classification,skip_backchannel,resume,skipped",
+    [
+        ("backchannel", True, False, True),
+        ("backchannel", False, False, False),
+        ("finished", True, False, False),
+        ("fallback", True, False, False),
+        ("backchannel", True, True, False),
+    ],
+)
+async def test_standalone_backchannel_gate(
+    restore_resolver,
+    caplog,
+    classification,
+    skip_backchannel,
+    resume,
+    skipped,
+    preserve,
+) -> None:
+    classifications = iter([classification, "finished"])
+
+    async def decide(_request):
+        label = next(classifications)
+        if label == "fallback":
+            return web.Response(status=503)
+        options = TURN_QUESTION["en"]["options"]
+        answer = options[2 if label == "backchannel" else 0]
+        return web.json_response(
+            {
+                "answers": {"turn": {"answer": answer, "probs": {answer: 0.99}}},
+            }
+        )
+
+    runner, url = await _serve(decide)
+    async with ClientSession() as client:
+        turn = duplexjev_detectors.TurnDetector(api_url=url, http_session=client)
+        activity, recognition, _ = _realtime_activity(
+            turn=turn,
+            preserve=preserve,
+            skip_backchannel=skip_backchannel,
+        )
+        _use_editable_audio(activity, recognition)
+        recognition._update_turn_detector(turn)
+        stream = recognition._turn_detector_stream
+        try:
+            speech = _pcm(0.3)
+            _push_realtime_audio(activity, recognition, speech)
+            current_sample = speech.samples_per_channel
+            await _advance_vad(
+                recognition,
+                speech,
+                sample_index=current_sample,
+                event_type=vad.VADEventType.START_OF_SPEECH,
+            )
+            prediction = stream.predict()
+            recognition._turn_detector_prediction_fut = prediction
+            await asyncio.wait_for(prediction, 1)
+            if resume:
+                resumed = _pcm(0.4)
+                _push_realtime_audio(activity, recognition, resumed)
+                current_sample += resumed.samples_per_channel
+                await _advance_vad(
+                    recognition,
+                    resumed,
+                    sample_index=current_sample,
+                    event_type=vad.VADEventType.START_OF_SPEECH,
+                )
+                assert recognition._turn_detector_prediction_fut is None
+                recognition._turn_detector_prediction_fut = stream.predict()
+            with caplog.at_level(logging.INFO):
+                silence = _pcm(0.25, amplitude=0)
+                _push_realtime_audio(activity, recognition, silence)
+                current_sample += silence.samples_per_channel
+                await _advance_vad(
+                    recognition,
+                    silence,
+                    sample_index=current_sample,
+                    event_type=vad.VADEventType.END_OF_SPEECH,
+                )
+                await _finish_eou(activity, recognition)
+            if skipped:
+                activity._rt_session.discard_audio_range.assert_called_once_with(
+                    0.0, pytest.approx(0.3)
+                )
+                activity._rt_session.clear_audio.assert_not_called()
+                activity._rt_session.commit_audio.assert_not_called()
+                activity._generate_reply.assert_not_called()
+                assert "duplexjev standalone backchannel skipped" in caplog.text
+                assert recognition._turn_detector_prediction_fut is None
+                speech = _pcm(0.4)
+                _push_realtime_audio(activity, recognition, speech)
+                current_sample += speech.samples_per_channel
+                await _advance_vad(
+                    recognition,
+                    speech,
+                    sample_index=current_sample,
+                    event_type=vad.VADEventType.START_OF_SPEECH,
+                )
+                recognition._turn_detector_prediction_fut = stream.predict()
+                _push_realtime_audio(activity, recognition, silence)
+                current_sample += silence.samples_per_channel
+                await _advance_vad(
+                    recognition,
+                    silence,
+                    sample_index=current_sample,
+                    event_type=vad.VADEventType.END_OF_SPEECH,
+                )
+                await _finish_eou(activity, recognition)
+                activity._rt_session.commit_audio.assert_called_once_with()
+                activity._generate_reply.assert_called_once()
+            else:
+                activity._rt_session.discard_audio_range.assert_not_called()
+                activity._rt_session.clear_audio.assert_not_called()
+                activity._rt_session.commit_audio.assert_called_once_with()
+                activity._generate_reply.assert_called_once()
+        finally:
+            await recognition._aclose()
+            await runner.cleanup()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("overlaps_playout", [False, True])
+async def test_backchannel_discard_respects_audio_and_playout_boundaries(
+    restore_resolver, overlaps_playout: bool
+) -> None:
+    activity, recognition, _ = _realtime_activity(
+        preserve=False,
+        skip_backchannel=True,
+        interruption_mode="vad",
+    )
+    _use_editable_audio(activity, recognition)
+    speech = _pcm(0.2)
+    silence = _pcm(0.25, amplitude=0)
+    next_speech = _pcm(0.032, amplitude=4000)
+    try:
+        if overlaps_playout:
+            recognition._on_start_of_agent_speech(started_at=time.time())
+        _push_realtime_audio(activity, recognition, speech)
+        if overlaps_playout:
+            # Playout has already stopped when VAD delivers the delayed onset.
+            recognition._on_end_of_agent_speech(ended_at=time.time())
+        await _advance_vad(
+            recognition,
+            speech,
+            sample_index=speech.samples_per_channel,
+            event_type=vad.VADEventType.START_OF_SPEECH,
+        )
+
+        prediction = asyncio.get_running_loop().create_future()
+        prediction.set_result(
+            _ClassifiedTurnEvent(
+                type="eot_prediction",
+                end_of_turn_probability=0.99,
+                last_speaking_time=time.time(),
+                turn_class="backchannel",
+                request_id=1,
+            )
+        )
+        recognition._turn_detector_prediction_fut = prediction
+        _push_realtime_audio(activity, recognition, silence)
+        # The next frame reaches realtime ahead of the older VAD end event.
+        _push_realtime_audio(activity, recognition, next_speech)
+        await _advance_vad(
+            recognition,
+            silence,
+            sample_index=speech.samples_per_channel + silence.samples_per_channel,
+            event_type=vad.VADEventType.END_OF_SPEECH,
+        )
+        await _finish_eou(activity, recognition)
+        activity._rt_session.clear_audio.assert_not_called()
+        if overlaps_playout:
+            activity._rt_session.discard_audio_range.assert_not_called()
+            activity._rt_session.commit_audio.assert_called_once_with()
+            activity._generate_reply.assert_called_once()
+        else:
+            activity._rt_session.discard_audio_range.assert_called_once_with(
+                0.0, pytest.approx(speech.duration)
+            )
+            activity._rt_session.commit_audio.assert_not_called()
+            activity._generate_reply.assert_not_called()
+    finally:
+        await recognition._aclose()
 
 
 @pytest.mark.asyncio
