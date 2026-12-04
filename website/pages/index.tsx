@@ -6,34 +6,50 @@ import classes from '../src/styles/landing.module.sass'
 import patternDefault from '../src/images/pattern_blue.png'
 import overlayDefault from '../src/images/pattern_landing.png'
 
-const plugins = [
-    {
-        name: '阿里云',
-        href: '/plugins/aliyun',
-        accent: 'cyan',
-        capabilities: ['Paraformer', 'CosyVoice', 'Qwen', 'Qwen Audio / Omni'],
-    },
+const capabilities = [
+    ['stt', '语音识别'],
+    ['tts', '语音合成'],
+    ['llm', '大模型'],
+    ['halfDuplex', '实时半双工语音'],
+    ['fullDuplex', '实时全双工语音'],
+    ['turnDetection', '回合检测'],
+    ['interruptionDetection', '打断检测'],
+] as const
+
+type Capability = (typeof capabilities)[number][0]
+
+const plugins: { name: string; href: string; accent: string; supports: Capability[] }[] = [
     {
         name: '火山引擎',
         href: '/plugins/volcengine',
         accent: 'violet',
-        capabilities: ['豆包 ASR', 'Seed TTS', '豆包 Seed', '豆包 O / SC'],
+        supports: ['stt', 'tts', 'llm', 'fullDuplex'],
+    },
+    {
+        name: '阿里云',
+        href: '/plugins/aliyun',
+        accent: 'cyan',
+        supports: ['stt', 'tts', 'llm', 'halfDuplex', 'fullDuplex'],
     },
     {
         name: 'Dify',
         href: '/plugins/dify',
         accent: 'green',
-        capabilities: [null, null, 'Chat App', null],
+        supports: ['llm'],
     },
     {
         name: 'FlashTTS',
         href: '/plugins/flashtts',
         accent: 'orange',
-        capabilities: [null, '自托管 TTS', null, null],
+        supports: ['tts'],
+    },
+    {
+        name: 'DuplexJev',
+        href: '/plugins/duplexjev-detectors',
+        accent: 'green',
+        supports: ['turnDetection', 'interruptionDetection'],
     },
 ]
-
-const capabilityNames = ['STT', 'TTS', 'LLM', 'REALTIME']
 
 export default function Home() {
     const backgroundStyle = {
@@ -45,25 +61,17 @@ export default function Home() {
         <Layout>
             <main className={classes['capability-home']} style={backgroundStyle}>
                 <header className={classes['capability-heading']}>
-                    <div className={classes['capability-kicker']}>
-                        <span />
-                        LIVEKIT PLUGIN ECOSYSTEM
-                    </div>
-                    <h1>中文模型能力矩阵</h1>
-                    <p>四个插件，覆盖语音识别、语音合成、文本模型与端到端实时语音。</p>
+                    <h1 id="capability-matrix-title">中文插件能力矩阵</h1>
                 </header>
 
                 <section
                     className={classes['matrix-shell']}
                     aria-labelledby="capability-matrix-title"
                 >
-                    <h2 id="capability-matrix-title" className={classes['sr-only']}>
-                        插件模型能力
-                    </h2>
                     <div
                         className={classes['matrix-scroll']}
                         role="region"
-                        aria-label="插件模型能力矩阵，可横向滚动"
+                        aria-label="插件能力，可横向滚动"
                         tabIndex={0}
                     >
                         <div className={classes['matrix']} role="table">
@@ -71,10 +79,10 @@ export default function Home() {
                                 className={`${classes['matrix-row']} ${classes['matrix-header']}`}
                                 role="row"
                             >
-                                <div role="columnheader">PLUGIN</div>
-                                {capabilityNames.map((capability) => (
+                                <div role="columnheader">插件</div>
+                                {capabilities.map(([capability, label]) => (
                                     <div role="columnheader" key={capability}>
-                                        {capability}
+                                        {label}
                                     </div>
                                 ))}
                             </div>
@@ -88,10 +96,7 @@ export default function Home() {
                                     key={plugin.name}
                                     style={{ '--row-index': index } as React.CSSProperties}
                                 >
-                                    <div className={classes['plugin-cell']} role="rowheader">
-                                        <span className={classes['plugin-index']}>
-                                            {String(index + 1).padStart(2, '0')}
-                                        </span>
+                                    <div role="rowheader">
                                         <Link
                                             to={plugin.href}
                                             noLinkLayout
@@ -102,32 +107,19 @@ export default function Home() {
                                         </Link>
                                     </div>
 
-                                    {plugin.capabilities.map((capability, capabilityIndex) => (
-                                        <div className={classes['capability-cell']} role="cell" key={capabilityNames[capabilityIndex]}>
-                                            {capability ? (
-                                                <span className={classes['capability-pill']}>
-                                                    <i aria-hidden="true" />
-                                                    {capability}
+                                    {capabilities.map(([capability]) => {
+                                        const supported = plugin.supports.includes(capability)
+                                        return (
+                                            <div role="cell" key={capability}>
+                                                <span role="img" aria-label={supported ? '支持' : '不支持'}>
+                                                    {supported ? '✅' : '❎'}
                                                 </span>
-                                            ) : (
-                                                <span
-                                                    className={classes['capability-empty']}
-                                                    aria-label="不支持"
-                                                >
-                                                    —
-                                                </span>
-                                            )}
-                                        </div>
-                                    ))}
+                                            </div>
+                                        )
+                                    })}
                                 </div>
                             ))}
                         </div>
-                    </div>
-                    <div className={classes['matrix-footer']}>
-                        <span>
-                            <i aria-hidden="true" /> 已支持
-                        </span>
-                        <span>点击服务商名称查看安装与配置</span>
                     </div>
                 </section>
             </main>

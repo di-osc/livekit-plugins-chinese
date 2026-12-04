@@ -1,12 +1,12 @@
 ---
 title: Realtime 会话
-teaser: 理解端到端实时语音、开场回复、轮次检测与工具结果生成
+teaser: 理解端到端实时语音、开场回复、回合检测与工具结果生成
 section: guides
 menu:
   - ['与流水线的区别', 'pipeline']
   - ['LiveKit 做什么', 'livekit']
   - ['开场回复', 'greeting']
-  - ['轮次检测', 'turn-detection']
+  - ['回合检测', 'turn-detection']
   - ['Smart Turn', 'smart-turn']
   - ['工具结果', 'tool-result']
   - ['延迟观测', 'latency']
@@ -54,9 +54,9 @@ await session.generate_reply(
 
 真实用户已经发言后，后续 `instructions` 继续作为一次性的本轮指令。
 
-## 轮次检测 {id="turn-detection"}
+## 回合检测 {id="turn-detection"}
 
-Realtime 模型开启服务端轮次检测时，LiveKit 会忽略 `AgentSession` 外层另外配置的
+Realtime 模型开启服务端回合检测时，LiveKit 会忽略 `AgentSession` 外层另外配置的
 TurnDetector，并打印：
 
 ```text
@@ -78,7 +78,7 @@ Qwen-Omni 使用 `QwenOmniTurnDetection.server_vad()` 或 `semantic_vad()`。不
 
 ## Smart Turn {id="smart-turn"}
 
-Qwen Audio 与 Qwen-Omni 的默认轮次检测都是 `server_vad`。`smart_turn` 和
+Qwen Audio 与 Qwen-Omni 的默认回合检测都是 `server_vad`。`smart_turn` 和
 `smart_turn_v2` 只用于 Qwen Audio，通过 `QwenAudioTurnDetection.smart_turn()` 或
 `smart_turn_v2()` 传入；3.1 更适合 `smart_turn_v2`。Qwen-Omni 不接受这两种类型，
 语义轮次使用 `QwenOmniTurnDetection.semantic_vad()`。`semantic_vad_ec()` 只接受

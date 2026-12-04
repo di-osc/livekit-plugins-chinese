@@ -23,8 +23,8 @@ menu:
 - STT：Paraformer 实时语音识别，默认模型为 `paraformer-realtime-v2`。
 - TTS：CosyVoice 流式语音合成，默认模型为 `cosyvoice-v3-flash`，默认音色为 `longanyang`。
 - LLM：百炼 OpenAI 兼容接口中的 Qwen 文本模型，默认模型为 `qwen-plus`。
-- Realtime：Qwen Audio 3.0 / 3.1，以及 Qwen-Omni 3.5 / 3.8。Audio 与 Omni 默认轮次检测都是 `server_vad`。
-- Audio Live：Qwen-Audio-Live 全双工。前台模型边听边说，任务可以委派给应用或后台模型。
+- 实时半双工语音支持 Qwen Audio 3.0 / 3.1 和 Qwen-Omni 3.5 / 3.8。两个系列都默认使用服务端 `server_vad`。
+- 实时全双工语音使用 Qwen-Audio-Live。前台模型边听边说，任务可以委派给应用或后台模型。
 
 ## 安装与凭证 {id="setup"}
 
@@ -200,7 +200,7 @@ wss://{workspace_id}.{region}.maas.aliyuncs.com/api-ws/v1/realtime
 | `region` | `cn-beijing` / `ap-southeast-1` | `cn-beijing` | 业务空间地域 |
 | `max_history_turns` | `1..50` | `50` | 发给 Qwen Audio 的历史轮数 |
 
-Qwen Audio 轮次检测：
+Qwen Audio 回合检测：
 
 ```python
 # 声学 VAD。threshold 默认 0.5，silence_duration_ms 默认 800
@@ -252,7 +252,7 @@ await session.start(
 
 仓库示例是 `examples/aliyun_qwen_omini_realtime.py`。`console` 只有麦克风；摄像头画面需要房间里有视频轨道。
 
-Qwen-Omni 轮次检测：
+Qwen-Omni 回合检测：
 
 ```python
 # 声学 VAD。threshold 默认 0.5，silence_duration_ms 默认 800
