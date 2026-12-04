@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import base64
-import os
 from collections import OrderedDict
 from collections.abc import Awaitable, Sequence
 from typing import Any, Callable, Union, cast
@@ -15,14 +14,6 @@ from openai.types.chat import (
 from livekit.agents import llm
 
 AsyncAzureADTokenProvider = Callable[[], Union[str, Awaitable[str]]]
-
-
-def get_base_url(base_url: str | None) -> str:
-    if not base_url:
-        base_url = os.getenv(
-            "VOLCENGINE_LLM_BASE_URL", "https://ark.cn-beijing.volces.com/api/v3"
-        )
-    return base_url
 
 
 def to_fnc_ctx(fnc_ctx: Sequence[llm.Tool]) -> list[ChatCompletionToolParam]:

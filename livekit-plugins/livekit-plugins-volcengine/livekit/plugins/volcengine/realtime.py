@@ -11,7 +11,7 @@ import warnings
 import weakref
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import aiohttp
 from livekit import rtc
@@ -26,6 +26,10 @@ from livekit.agents.types import (
 )
 
 from .log import logger
+
+if TYPE_CHECKING:
+    from livekit.agents import AgentSession, SpeechCreatedEvent
+    from livekit.agents.voice import SpeechHandle
 
 
 _SEED_DUPLEX_MODEL = "1.2.6.1"
@@ -216,6 +220,7 @@ class _ResponseGeneration:
     """timestamp when the response was created"""
     _first_token_timestamp: float | None = None
     """timestamp when the first token was received"""
+    received_audio: bool = False
 
 
 class SeedDuplex(llm.RealtimeModel):
@@ -286,6 +291,49 @@ class SeedDuplex(llm.RealtimeModel):
         )
         self._http_session = http_session
         self._sessions = weakref.WeakSet[RealtimeSession]()
+        self._agent_session: weakref.ReferenceType[AgentSession] | None = None
+        self._local_speech: SpeechHandle | None = None
+
+    def bind_agent_session(self, session: AgentSession) -> None:
+        """Clear queued AgentSession audio when SeedDuplex recognizes a barge-in.
+
+        Bind before starting the AgentSession. Standalone RealtimeSession callers
+        manage their own audio playback.
+        """
+        previous = self._agent_session() if self._agent_session else None
+        if previous is session:
+            return
+        if previous is not None:
+            previous.off("speech_created", self._on_speech_created)
+        self._local_speech = None
+        self._agent_session = weakref.ref(session)
+        session.on("speech_created", self._on_speech_created)
+
+    def _on_speech_created(self, event: SpeechCreatedEvent) -> None:
+        if event.source == "say":
+            # Audio such as a cached greeting plays outside the provider's generation.
+            self._local_speech = event.speech_handle
+
+    @property
+    def _current_speech(self) -> SpeechHandle | None:
+        session = self._agent_session() if self._agent_session else None
+        return session.current_speech if session is not None else None
+
+    def _stop_interrupted_playout(self, interrupted: SpeechHandle | None) -> None:
+        speech = self._current_speech
+        if (
+            speech is not None
+            and (speech is interrupted or speech is self._local_speech)
+            and speech.allow_interruptions
+            and not speech.done()
+            and not speech.interrupted
+        ):
+            # Interrupt only this local handle. The provider is already taking the new turn.
+            speech.interrupt(source="audio_activity")
+            logger.info(
+                "SeedDuplex barge-in stopped local playout",
+                extra={"speech_id": speech.id},
+            )
 
     @property
     def model(self) -> str:
@@ -393,6 +441,7 @@ class RealtimeSession(llm.RealtimeSession):
         self._current_generation: _ResponseGeneration | None = None
         self._current_generation_event: llm.GenerationCreatedEvent | None = None
         self._current_item: _MessageGeneration | None = None
+        self._ended_during_audio: SpeechHandle | None = None
         self._remote_chat_ctx = llm.remote_chat_context.RemoteChatContext()
         self._chat_ctx = llm.ChatContext.empty()
 
@@ -527,6 +576,9 @@ class RealtimeSession(llm.RealtimeSession):
                 if kind == "conversation.item.input_audio_transcription.started":
                     item_id = str(event.get("item_id") or utils.shortuuid("item_"))
                     self._input_transcripts[item_id] = ""
+                    interrupted = self._ended_during_audio
+                    self._ended_during_audio = None
+                    self._realtime_model._stop_interrupted_playout(interrupted)
                     self.emit("input_speech_started", llm.InputSpeechStartedEvent())
                 elif kind == "conversation.item.input_audio_transcription.delta":
                     item_id = str(event.get("item_id") or "")
@@ -561,9 +613,9 @@ class RealtimeSession(llm.RealtimeSession):
                     self._ensure_generation()
                     if self._current_generation._first_token_timestamp is None:
                         self._current_generation._first_token_timestamp = time.time()
+                    # SeedDuplex can send trailing text after output_text.done.
+                    # Close the text channel when the whole generation ends.
                     self._current_item.text_ch.send_nowait(event.get("delta", ""))
-                elif kind == "response.output_text.done" and self._current_item:
-                    self._current_item.text_ch.close()
                 elif kind == "response.output_audio.delta":
                     if not self._realtime_model.capabilities.audio_output:
                         continue
@@ -571,6 +623,8 @@ class RealtimeSession(llm.RealtimeSession):
                     if self._current_generation._first_token_timestamp is None:
                         self._current_generation._first_token_timestamp = time.time()
                     data = base64.b64decode(event.get("delta", ""))
+                    if data:
+                        self._current_generation.received_audio = True
                     self._current_item.audio_ch.send_nowait(
                         rtc.AudioFrame(
                             data=data,
@@ -618,7 +672,9 @@ class RealtimeSession(llm.RealtimeSession):
         finally:
             await utils.aio.cancel_and_wait(*tasks)
 
-    def _ensure_generation(self) -> llm.GenerationCreatedEvent:
+    def _ensure_generation(
+        self, *, user_initiated: bool = False
+    ) -> llm.GenerationCreatedEvent:
         if self._current_generation is not None:
             assert self._current_generation_event is not None
             return self._current_generation_event
@@ -626,10 +682,11 @@ class RealtimeSession(llm.RealtimeSession):
             utils.aio.Chan(), utils.aio.Chan(), time.time()
         )
         self._current_generation = generation
+        self._ended_during_audio = None
         generation_event = llm.GenerationCreatedEvent(
             message_stream=generation.message_ch,
             function_stream=generation.function_ch,
-            user_initiated=False,
+            user_initiated=user_initiated,
         )
         self._current_generation_event = generation_event
         self.emit("generation_created", generation_event)
@@ -661,6 +718,10 @@ class RealtimeSession(llm.RealtimeSession):
             or utils.shortuuid("response_")
         )
         generation = self._current_generation
+        if generation is not None and generation.received_audio:
+            # A natural end closes audio with output_audio.done before response.done.
+            # On a server barge-in, response.done takes its place and the new input starts.
+            self._ended_during_audio = self._realtime_model._current_speech
         created = generation._created_timestamp if generation else time.time()
         duration = max(time.time() - created, 1e-6)
         response_cost = _estimate_realtime_cost_cny(usage)
@@ -919,7 +980,7 @@ class RealtimeSession(llm.RealtimeSession):
                 }
             )
             self._sent_user_item_ids.add(user_item_id)
-        future.set_result(self._ensure_generation())
+        future.set_result(self._ensure_generation(user_initiated=True))
         return future
 
     def interrupt(self) -> None:

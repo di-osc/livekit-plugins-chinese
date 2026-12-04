@@ -131,14 +131,17 @@ async def test_seed_duplex_wire_model_and_canceled_response(audio_output: bool) 
         incoming.put_nowait({"type": "session.created", "session": {"id": "session"}})
         incoming.put_nowait({"type": "response.output_audio.delta", "delta": "AAA="})
         incoming.put_nowait({"type": "response.output_text.delta", "delta": "first"})
+        incoming.put_nowait({"type": "response.output_text.done"})
+        incoming.put_nowait({"type": "response.output_text.delta", "delta": " tail"})
         incoming.put_nowait({"type": "response.canceled"})
         incoming.put_nowait({"type": "response.output_text.delta", "delta": "second"})
         incoming.put_nowait({"type": "response.done"})
 
-        for text in ("first", "second"):
+        for text_deltas in (["first", " tail"], ["second"]):
             generation = await asyncio.wait_for(generations.get(), 1)
+            assert not generation.user_initiated
             [message] = [item async for item in generation.message_stream]
-            assert [delta async for delta in message.text_stream] == [text]
+            assert [delta async for delta in message.text_stream] == text_deltas
             assert [frame async for frame in message.audio_stream] == []
     finally:
         await asyncio.wait_for(model.aclose(), 1)
@@ -257,9 +260,10 @@ async def test_volcengine_realtime_text_input_is_a_user_message() -> None:
     session._sent_user_item_ids = set()
     events: list[dict] = []
     session._send_json_event = events.append
-    session._ensure_generation = lambda: object()
+    session._ensure_generation = Mock(return_value=object())
 
     session.generate_reply(instructions="今天天气怎么样")
+    session._ensure_generation.assert_called_once_with(user_initiated=True)
 
     assert events[0]["type"] == "conversation.item.create"
     item = events[0]["items"][0]

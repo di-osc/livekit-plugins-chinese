@@ -1,4 +1,7 @@
-"""火山引擎豆包实时语音模型 3.0（Seeduplex）示例。"""
+"""火山引擎 SeedDuplex 纯语音全双工示例。
+
+运行 `uv run --all-packages python examples/volcengine_seed_duplex.py console`。
+"""
 
 import os
 
