@@ -16,7 +16,7 @@ type ApiDetails = {
         title: string
         slug: string
     } | null
-    trainable: string | null
+    trainable: boolean | string | null
 }
 
 export type PropsPageBase = {
@@ -27,7 +27,7 @@ export type PropsPageBase = {
     slug: string
     sectionTitle: string | null
     theme: string | null
-    section: string
+    section: string | null
     isIndex: boolean
 }
 
@@ -97,26 +97,23 @@ export const getStaticProps: GetStaticProps<PropsPage, ParsedUrlQuery> = async (
         mdxOptions: { remarkPlugins },
     })
 
-    if (!mdx.frontmatter) {
+    const { frontmatter } = mdx
+    if (!frontmatter) {
         throw new Error(`Frontmatter missing for ${pathFileWithIndexAndExtension}`)
     }
 
+    const { section: declaredSection, api_string_name: stringName, api_trainable: trainable } =
+        frontmatter
     const parentFolder =
         listPathFileWithIndex.length > 1
             ? listPathFileWithIndex[listPathFileWithIndex.length - 2]
             : null
-    const section = mdx.frontmatter.section ?? parentFolder
+    const section = typeof declaredSection === 'string' ? declaredSection : parentFolder
     const sectionMeta = section ? recordSection[section] ?? null : null
-    const baseClass = null
     const apiDetails: ApiDetails = {
-        stringName: mdx.frontmatter.api_string_name ?? null,
-        baseClass: baseClass
-            ? {
-                  title: mdx.frontmatter.title,
-                  slug: mdx.frontmatter.api_base_class,
-              }
-            : null,
-        trainable: mdx.frontmatter.api_trainable ?? null,
+        stringName: typeof stringName === 'string' ? stringName : null,
+        baseClass: null,
+        trainable: typeof trainable === 'boolean' || typeof trainable === 'string' ? trainable : null,
     }
 
     const slug = `/${args.params.listPathPage.join('/')}`
@@ -130,7 +127,7 @@ export const getStaticProps: GetStaticProps<PropsPage, ParsedUrlQuery> = async (
 
     return {
         props: {
-            ...mdx.frontmatter,
+            ...frontmatter,
             slug,
             mdx,
             sectionTitle: sectionMeta?.title ?? null,

@@ -20,6 +20,16 @@ function getIcon(dest) {
     return null
 }
 
+/**
+ * @param {Omit<React.ComponentProps<typeof NextLink>, 'href' | 'ref'> & {
+ *   to?: string,
+ *   href?: string,
+ *   noLinkLayout?: boolean,
+ *   hideIcon?: boolean,
+ *   ws?: boolean,
+ *   forceExternal?: boolean,
+ * }} props
+ */
 export default function Link({
     children,
     to,
