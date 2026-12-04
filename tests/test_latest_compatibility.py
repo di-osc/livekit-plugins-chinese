@@ -4,7 +4,7 @@ import pytest
 
 from livekit.agents import DEFAULT_API_CONNECT_OPTIONS
 from livekit.plugins.aliyun.tts import TTS as AliyunTTS
-from livekit.plugins.volcengine.realtime import RealtimeModel as VolcengineRealtimeModel
+from livekit.plugins.volcengine import SeedDuplex
 from livekit.plugins.volcengine.llm import LLM as VolcengineLLM
 
 
@@ -29,7 +29,7 @@ def test_volcengine_llm_defaults_to_current_doubao_model() -> None:
 
 
 def test_volcengine_realtime_accepts_agents_turn_detection_keyword() -> None:
-    signature = inspect.signature(VolcengineRealtimeModel.session)
+    signature = inspect.signature(SeedDuplex.session)
 
     assert "turn_detection_disabled" in signature.parameters
     assert (

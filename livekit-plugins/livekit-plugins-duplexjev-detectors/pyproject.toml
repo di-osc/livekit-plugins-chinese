@@ -9,7 +9,7 @@ authors = [
 keywords = ["webrtc", "realtime", "audio", "livekit", "turn-detection", "duplexjev"]
 requires-python = ">=3.10"
 dependencies = [
-    "livekit-agents>=1.9.0,<1.10",
+    "livekit-agents>=1.9.1,<1.10",
     "aiohttp>=3.10.10",
     "numpy>=1.26",
 ]

@@ -4,10 +4,9 @@ The detector reads the turn state from the user's audio. ``AgentSession`` pushes
 every input frame into the stream, calls ``predict()`` after the VAD has seen a
 short silence, and waits up to ``prediction_timeout`` for a ``TurnDetectionEvent``.
 
-``predict(chat_ctx)`` and ``on_start_of_turn(started_at)`` are part of the
-LiveKit 1.9 streaming turn-detector protocol. The last assistant message is
-taken from ``chat_ctx`` when present, otherwise from ``attach()`` /
-``set_assistant_said()``.
+The stream uses LiveKit's speech lifecycle callbacks to mark user audio. The
+last assistant message is taken from ``chat_ctx`` when present, otherwise from
+``attach()`` / ``set_assistant_said()``.
 """
 
 from __future__ import annotations
@@ -200,6 +199,9 @@ class TurnDetectorStream:
         self._n_samples = 0
         self._origin = 0
         self._turn_mark: int | None = None
+        self._agent_speech_started_at: float | None = None
+        self._agent_speech_ended_at: float | None = None
+        self._user_speech_ended_at: float | None = None
         self._max_samples = int(max(detector._window_s, 1.0) * SAMPLE_RATE * 2)
         self._in_rate: int | None = None
         self._resampler: rtc.AudioResampler | None = None
@@ -297,8 +299,34 @@ class TurnDetectorStream:
         self._n_samples = 0
         self._origin = 0
         self._turn_mark = None
+        self._user_speech_ended_at = None
         self._in_rate = None
         self._resampler = None
+
+    def on_start_of_agent_speech(self, started_at: float) -> None:
+        self._agent_speech_started_at = started_at
+
+    def on_end_of_agent_speech(self, ended_at: float) -> None:
+        self._agent_speech_started_at = None
+        self._agent_speech_ended_at = ended_at
+
+    def on_end_of_user_speech(self, ended_at: float) -> None:
+        self._user_speech_ended_at = ended_at
+
+    def on_start_of_user_speech(self, started_at: float, *, new_turn: bool) -> None:
+        """Start a new audio window if the agent spoke between user utterances."""
+        if new_turn or self._agent_spoke_since_user_speech(started_at):
+            self.on_start_of_turn(started_at)
+
+    def _agent_spoke_since_user_speech(self, started_at: float) -> bool:
+        user_ended_at = self._user_speech_ended_at
+        if user_ended_at is None:
+            return False
+        agent_started_at = self._agent_speech_started_at
+        if agent_started_at is not None and agent_started_at <= started_at:
+            return True
+        agent_ended_at = self._agent_speech_ended_at
+        return agent_ended_at is not None and user_ended_at < agent_ended_at
 
     def on_start_of_turn(self, started_at: float) -> None:
         """Mark where the current user turn starts in the audio buffer."""

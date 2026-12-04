@@ -22,11 +22,10 @@ async def entrypoint(ctx: agents.JobContext) -> None:
         )
 
     session = AgentSession(
-        llm=volcengine.RealtimeModel(
+        llm=volcengine.SeedDuplex(
             api_key=api_key,
             app_id=app_id,
             access_token=access_token,
-            model="O",
             speaker="zh_female_vv_jupiter_bigtts",
             system_role="你是一个简洁、友好的中文语音助手。",
             opening="你好，请问有什么可以帮你？",
@@ -40,4 +39,8 @@ async def entrypoint(ctx: agents.JobContext) -> None:
 
 
 if __name__ == "__main__":
-    agents.cli.run_app(agents.WorkerOptions(entrypoint_fnc=entrypoint, agent_name="volcengine-realtime"))
+    agents.cli.run_app(
+        agents.WorkerOptions(
+            entrypoint_fnc=entrypoint, agent_name="volcengine-realtime"
+        )
+    )

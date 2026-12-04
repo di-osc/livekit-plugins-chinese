@@ -1,8 +1,16 @@
-import pytest
-from livekit.agents import llm
+import asyncio
+import json
+import logging
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
+import aiohttp
+import pytest
+from livekit.agents import Agent, AgentSession, llm
+from livekit.agents.voice.agent_activity import AgentActivity
+
+from livekit.plugins import volcengine
 from livekit.plugins.volcengine.realtime import (
-    RealtimeModel,
     _RealtimeOptions,
     _completed_transcript,
     _estimate_realtime_cost_cny,
@@ -12,7 +20,7 @@ from livekit.plugins.volcengine.realtime import (
 
 
 def test_volcengine_realtime_uses_duplex_v3_endpoint() -> None:
-    model = RealtimeModel(api_key="api-key")
+    model = volcengine.SeedDuplex(api_key="api-key")
 
     assert model._opts.ws_url == (
         "wss://openspeech.bytedance.com/api/v3/duplex/realtime/dialogue"
@@ -23,10 +31,12 @@ def test_volcengine_realtime_uses_duplex_v3_endpoint() -> None:
     assert headers["X-Api-Connect-Id"]
     assert headers["X-Api-Request-Id"] == headers["X-Api-Connect-Id"]
     assert "X-Api-App-Id" not in headers
+    assert model.model == "1.2.6.1"
+    assert model.provider == "volcengine"
 
 
 def test_volcengine_realtime_strips_api_key_whitespace() -> None:
-    model = RealtimeModel(api_key="  api-key  \n")
+    model = volcengine.SeedDuplex(api_key="  api-key  \n")
 
     assert model._opts.api_key == "api-key"
     assert model._opts.get_ws_headers()["X-Api-Key"] == "api-key"
@@ -39,9 +49,7 @@ def test_volcengine_realtime_legacy_auth_remains_supported() -> None:
         api_key=None,
         bot_name="bot",
         system_role="system",
-        max_session_duration=None,
         conn_options=object(),  # type: ignore[arg-type]
-        modalities=["audio", "text"],
     )
 
     headers = opts.get_ws_headers()
@@ -53,16 +61,145 @@ def test_volcengine_realtime_legacy_auth_remains_supported() -> None:
 
 
 def test_volcengine_realtime_session_config_is_v3_duplex() -> None:
-    model = RealtimeModel(api_key="api-key", system_role="be concise")
+    model = volcengine.SeedDuplex(api_key="api-key", system_role="be concise")
     opts = model._opts
 
     assert opts.format == "pcm_s16le"
-    assert opts.get_start_session_reqs("dialog")["dialog"]["dialog_id"] == "dialog"
-    assert opts.get_start_session_reqs("dialog")["tts"]["audio_config"] == {
+    extensions = opts.get_session_extensions("dialog")
+    assert extensions["dialog"]["dialog_id"] == "dialog"
+    assert extensions["tts"]["audio_config"] == {
         "channel": 1,
         "format": "pcm_s16le",
         "sample_rate": 24000,
     }
+
+
+@pytest.mark.parametrize("old_model", ["O", "SC"])
+def test_volcengine_legacy_entry_point_warns_and_uses_seed_duplex(
+    old_model: str,
+) -> None:
+    with pytest.warns(DeprecationWarning, match="volcengine.SeedDuplex"):
+        model = volcengine.RealtimeModel(api_key="api-key", model=old_model)
+
+    assert isinstance(model, volcengine.SeedDuplex)
+    assert model.model == "1.2.6.1"
+
+
+def test_seed_duplex_does_not_log_search_credentials(caplog) -> None:
+    with caplog.at_level(logging.INFO):
+        volcengine.SeedDuplex(
+            api_key="api-key",
+            enable_volc_websearch=True,
+            volc_websearch_api_key="search-key-that-must-stay-private",
+        )
+    assert "search-key-that-must-stay-private" not in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("audio_output", [False, True])
+async def test_seed_duplex_wire_model_and_canceled_response(audio_output: bool) -> None:
+    incoming: asyncio.Queue[dict] = asyncio.Queue()
+    generations: asyncio.Queue[llm.GenerationCreatedEvent] = asyncio.Queue()
+    request_sent = asyncio.Event()
+    sent: list[dict] = []
+
+    class WebSocket:
+        async def send_str(self, data: str) -> None:
+            sent.append(json.loads(data))
+            request_sent.set()
+
+        async def __aiter__(self):
+            while True:
+                yield SimpleNamespace(
+                    type=aiohttp.WSMsgType.TEXT, data=json.dumps(await incoming.get())
+                )
+
+        close = AsyncMock()
+
+    ws = WebSocket()
+    http_session = SimpleNamespace(ws_connect=AsyncMock(return_value=ws))
+    model = volcengine.SeedDuplex(
+        api_key="api-key", http_session=http_session, audio_output=audio_output
+    )
+    assert model.capabilities.audio_output is audio_output
+    session = model.session()
+    session.on("generation_created", generations.put_nowait)
+    try:
+        await asyncio.wait_for(request_sent.wait(), 1)
+        assert sent[0]["type"] == "session.create"
+        assert sent[0]["session"]["model"] == "1.2.6.1"
+        incoming.put_nowait({"type": "session.created", "session": {"id": "session"}})
+        incoming.put_nowait({"type": "response.output_audio.delta", "delta": "AAA="})
+        incoming.put_nowait({"type": "response.output_text.delta", "delta": "first"})
+        incoming.put_nowait({"type": "response.canceled"})
+        incoming.put_nowait({"type": "response.output_text.delta", "delta": "second"})
+        incoming.put_nowait({"type": "response.done"})
+
+        for text in ("first", "second"):
+            generation = await asyncio.wait_for(generations.get(), 1)
+            [message] = [item async for item in generation.message_stream]
+            assert [delta async for delta in message.text_stream] == [text]
+            assert [frame async for frame in message.audio_stream] == []
+    finally:
+        await asyncio.wait_for(model.aclose(), 1)
+    assert sent[-1]["type"] == "session.close"
+    ws.close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_seed_duplex_asr_start_does_not_interrupt_playout() -> None:
+    model = volcengine.SeedDuplex(api_key="api-key")
+    session = AgentSession(llm=model)
+    activity = AgentActivity(Agent(instructions="test"), session)
+    activity.interrupt = Mock()
+
+    activity._on_input_speech_started(llm.InputSpeechStartedEvent())
+
+    assert session.user_state == "speaking"
+    activity.interrupt.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_seed_duplex_sends_tool_results_once_in_a_batch() -> None:
+    model = volcengine.SeedDuplex(api_key="api-key")
+    assert model.capabilities.auto_tool_reply_generation
+    session = object.__new__(RealtimeSession)
+    session._sent_user_item_ids = set()
+    session._sent_tool_call_ids = set()
+    events: list[dict] = []
+    session._send_json_event = events.append
+
+    @llm.function_tool
+    async def check(value: str) -> str:
+        """Check a value."""
+        return value
+
+    await session.update_tools([check])
+    first = llm.FunctionCallOutput(call_id="call_1", output="done", is_error=False)
+    second = llm.FunctionCallOutput(call_id="call_2", output="failed", is_error=True)
+    ctx = llm.ChatContext(items=[first, second, first])
+
+    await session.update_chat_ctx(ctx)
+    await session.update_chat_ctx(ctx.copy())
+
+    [config, event] = events
+    [tool] = config["session"]["tools"]
+    assert tool["type"] == "function"
+    assert tool["name"] == "check"
+    assert tool["parameters"]["properties"]["value"]["type"] == "string"
+    assert event["type"] == "conversation.item.create"
+    assert event["items"] == [
+        {
+            "call_id": "call_1",
+            "role": "tool",
+            "content": [{"type": "input_text", "text": "done"}],
+        },
+        {
+            "call_id": "call_2",
+            "role": "tool",
+            "content": [{"type": "input_text", "text": "failed"}],
+        },
+    ]
 
 
 def test_volcengine_realtime_parses_usage_and_estimates_cost() -> None:

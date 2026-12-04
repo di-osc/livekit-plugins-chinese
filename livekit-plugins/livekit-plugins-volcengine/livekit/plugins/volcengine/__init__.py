@@ -1,10 +1,10 @@
 from .llm import LLM
 from .stt import STT
 from .tts import TTS
-from .realtime import RealtimeModel
+from .realtime import RealtimeModel, SeedDuplex
 from .version import __version__
 
-__all__ = ["TTS", "LLM", "STT", "RealtimeModel", "__version__"]
+__all__ = ["TTS", "LLM", "STT", "SeedDuplex", "RealtimeModel", "__version__"]
 
 from livekit.agents import Plugin
 

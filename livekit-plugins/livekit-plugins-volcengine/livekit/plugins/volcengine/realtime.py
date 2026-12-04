@@ -1,21 +1,19 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
-import copy
 import json
 import os
 import time
-import weakref
-import gzip
 import uuid
-import base64
-from collections.abc import Iterator
+import warnings
+import weakref
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
-from typing import Any, Literal, Callable
+from typing import Any, Literal
 
 import aiohttp
-import numpy as np
 from livekit import rtc
 from livekit.agents import llm, utils
 from livekit.agents.metrics import RealtimeModelMetrics
@@ -30,6 +28,7 @@ from livekit.agents.types import (
 from .log import logger
 
 
+_SEED_DUPLEX_MODEL = "1.2.6.1"
 _TOKENS_PER_MILLION = 1_000_000
 _INPUT_TEXT_PRICE_CNY = 10.0
 _INPUT_AUDIO_PRICE_CNY = 80.0
@@ -121,149 +120,13 @@ def _completed_transcript(event: dict[str, Any], accumulated: str = "") -> str:
     return str(event.get("transcript") or event.get("text") or accumulated)
 
 
-PROTOCOL_VERSION = 0b0001
-DEFAULT_HEADER_SIZE = 0b0001
-
-PROTOCOL_VERSION_BITS = 4
-HEADER_BITS = 4
-MESSAGE_TYPE_BITS = 4
-MESSAGE_TYPE_SPECIFIC_FLAGS_BITS = 4
-MESSAGE_SERIALIZATION_BITS = 4
-MESSAGE_COMPRESSION_BITS = 4
-RESERVED_BITS = 8
-
-# Message Type:
-CLIENT_FULL_REQUEST = 0b0001
-CLIENT_AUDIO_ONLY_REQUEST = 0b0010
-
-SERVER_FULL_RESPONSE = 0b1001
-SERVER_ACK = 0b1011
-SERVER_ERROR_RESPONSE = 0b1111
-
-# Message Type Specific Flags
-NO_SEQUENCE = 0b0000  # no check sequence
-POS_SEQUENCE = 0b0001
-NEG_SEQUENCE = 0b0010
-NEG_SEQUENCE_1 = 0b0011
-
-MSG_WITH_EVENT = 0b0100
-
-# Message Serialization
-NO_SERIALIZATION = 0b0000
-JSON = 0b0001
-THRIFT = 0b0011
-CUSTOM_TYPE = 0b1111
-
-# Message Compression
-NO_COMPRESSION = 0b0000
-GZIP = 0b0001
-CUSTOM_COMPRESSION = 0b1111
-
-
-def generate_header(
-    version=PROTOCOL_VERSION,
-    message_type=CLIENT_FULL_REQUEST,
-    message_type_specific_flags=MSG_WITH_EVENT,
-    serial_method=JSON,
-    compression_type=GZIP,
-    reserved_data=0x00,
-    extension_header=bytes(),
-):
-    """
-    protocol_version(4 bits), header_size(4 bits),
-    message_type(4 bits), message_type_specific_flags(4 bits)
-    serialization_method(4 bits) message_compression(4 bits)
-    reserved （8bits) 保留字段
-    header_extensions 扩展头(大小等于 8 * 4 * (header_size - 1) )
-    """
-    header = bytearray()
-    header_size = int(len(extension_header) / 4) + 1
-    header.append((version << 4) | header_size)
-    header.append((message_type << 4) | message_type_specific_flags)
-    header.append((serial_method << 4) | compression_type)
-    header.append(reserved_data)
-    header.extend(extension_header)
-    return header
-
-
-def parse_response(res):
-    """
-    - header
-        - (4bytes)header
-        - (4bits)version(v1) + (4bits)header_size
-        - (4bits)messageType + (4bits)messageTypeFlags
-            -- 0001	CompleteClient | -- 0001 hasSequence
-            -- 0010	audioonly      | -- 0010 isTailPacket
-                                           | -- 0100 hasEvent
-        - (4bits)payloadFormat + (4bits)compression
-        - (8bits) reserve
-    - payload
-        - [optional 4 bytes] event
-        - [optional] session ID
-          -- (4 bytes)session ID len
-          -- session ID data
-        - (4 bytes)data len
-        - data
-    """
-    if isinstance(res, str):
-        return {}
-    # protocol_version = res[0] >> 4
-    header_size = res[0] & 0x0F
-    message_type = res[1] >> 4
-    message_type_specific_flags = res[1] & 0x0F
-    serialization_method = res[2] >> 4
-    message_compression = res[2] & 0x0F
-    # reserved = res[3]
-    # header_extensions = res[4 : header_size * 4]
-    payload = res[header_size * 4 :]
-    result = {}
-    payload_msg = None
-    payload_size = 0
-    start = 0
-    if message_type == SERVER_FULL_RESPONSE or message_type == SERVER_ACK:
-        result["message_type"] = "SERVER_FULL_RESPONSE"
-        if message_type == SERVER_ACK:
-            result["message_type"] = "SERVER_ACK"
-        if message_type_specific_flags & NEG_SEQUENCE > 0:
-            result["seq"] = int.from_bytes(payload[:4], "big", signed=False)
-            start += 4
-        if message_type_specific_flags & MSG_WITH_EVENT > 0:
-            result["event"] = int.from_bytes(payload[:4], "big", signed=False)
-            start += 4
-        payload = payload[start:]
-        session_id_size = int.from_bytes(payload[:4], "big", signed=True)
-        session_id = payload[4 : session_id_size + 4]
-        result["session_id"] = str(session_id)
-        payload = payload[4 + session_id_size :]
-        payload_size = int.from_bytes(payload[:4], "big", signed=False)
-        payload_msg = payload[4:]
-    elif message_type == SERVER_ERROR_RESPONSE:
-        code = int.from_bytes(payload[:4], "big", signed=False)
-        result["code"] = code
-        payload_size = int.from_bytes(payload[4:8], "big", signed=False)
-        payload_msg = payload[8:]
-    if payload_msg is None:
-        return result
-    if message_compression == GZIP:
-        payload_msg = gzip.decompress(payload_msg)
-    if serialization_method == JSON:
-        payload_msg = json.loads(str(payload_msg, "utf-8"))
-    elif serialization_method != NO_SERIALIZATION:
-        payload_msg = str(payload_msg, "utf-8")
-    result["payload_msg"] = payload_msg
-    result["payload_size"] = payload_size
-    return result
-
-
 @dataclass
 class _RealtimeOptions:
     app_id: str | None
     access_token: str | None
     bot_name: str
     system_role: str
-    max_session_duration: float | None
     conn_options: APIConnectOptions
-    modalities: list[Literal["text", "audio"]]
     api_key: str | None = None
     opening: str = "你好啊，今天过得怎么样？"
     speaking_style: str = "你的说话风格简洁明了，语速适中，语调自然。"
@@ -271,7 +134,6 @@ class _RealtimeOptions:
     sample_rate: int = 24000
     num_channels: int = 1
     format: str = "pcm_s16le"
-    model: Literal["O", "SC"] = "O"
     character_manifest: str | None = None
     end_smooth_window_ms: int = 500
     enable_volc_websearch: bool = False
@@ -306,7 +168,7 @@ class _RealtimeOptions:
         )
         return headers
 
-    def get_start_session_reqs(self, dialog_id: str | None) -> dict:
+    def get_session_extensions(self, dialog_id: str | None) -> dict:
         return {
             "asr": {
                 "extra": {
@@ -343,8 +205,6 @@ class _MessageGeneration:
     message_id: str
     text_ch: utils.aio.Chan[str]
     audio_ch: utils.aio.Chan[rtc.AudioFrame]
-    audio_transcript: str = ""
-    modalities: asyncio.Future[list[Literal["text", "audio"]]] | None = None
 
 
 @dataclass
@@ -352,16 +212,15 @@ class _ResponseGeneration:
     message_ch: utils.aio.Chan[llm.MessageGeneration]
     function_ch: utils.aio.Chan[llm.FunctionCall]
 
-    messages: dict[str, _MessageGeneration]
-
-    _done_fut: asyncio.Future[None]
     _created_timestamp: float
     """timestamp when the response was created"""
     _first_token_timestamp: float | None = None
     """timestamp when the first token was received"""
 
 
-class RealtimeModel(llm.RealtimeModel):
+class SeedDuplex(llm.RealtimeModel):
+    """Doubao Realtime Voice 3.0 over the Volcengine full-duplex speech API."""
+
     def __init__(
         self,
         bot_name: str = "豆包",
@@ -372,39 +231,29 @@ class RealtimeModel(llm.RealtimeModel):
         access_token: str | None = None,
         api_key: str | None = None,
         system_role: str | None = None,
-        character_manifest: str = None,
-        model: Literal["O", "SC"] = "O",
+        character_manifest: str | None = None,
         end_smooth_window_ms: int = 500,
         enable_volc_websearch: bool = False,
         volc_websearch_type: Literal["web_summary", "web"] = "web_summary",
-        volc_websearch_api_key: str = None,
+        volc_websearch_api_key: str | None = None,
         volc_websearch_no_result_message: str = "抱歉，我找不到相关信息。",
-        rag_fn: Callable[[str], str] = None,
         audio_output: bool = True,
         modalities: NotGivenOr[list[Literal["text", "audio"]]] = NOT_GIVEN,
         http_session: aiohttp.ClientSession | None = None,
-        max_session_duration: NotGivenOr[float | None] = NOT_GIVEN,
         conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS,
     ) -> None:
-        modalities = modalities if utils.is_given(modalities) else ["text", "audio"]
+        if not utils.is_given(modalities):
+            modalities = ["text", "audio"] if audio_output else ["text"]
         super().__init__(
             capabilities=llm.RealtimeCapabilities(
-                message_truncation=True,
+                message_truncation=False,
                 turn_detection=True,
                 user_transcription=True,
-                auto_tool_reply_generation=False,
+                auto_tool_reply_generation=True,
                 audio_output=("audio" in modalities),
                 manual_function_calls=True,
+                supports_overlapping_speech=True,
             )
-        )
-        logger.info(f"Model: {model}")
-        logger.info(f"Character Manifest: {character_manifest}")
-        logger.info(f"End Smooth Window MS: {end_smooth_window_ms}")
-        logger.info(f"Enable Volc Websearch: {enable_volc_websearch}")
-        logger.info(f"Volc Websearch Type: {volc_websearch_type}")
-        logger.info(f"Volc Websearch API Key: {volc_websearch_api_key}")
-        logger.info(
-            f"Volc Websearch No Result Message: {volc_websearch_no_result_message}"
         )
         api_key = _clean_secret(
             api_key or os.environ.get("VOLCENGINE_REALTIME_API_KEY")
@@ -428,27 +277,23 @@ class RealtimeModel(llm.RealtimeModel):
             opening=opening,
             speaking_style=speaking_style,
             character_manifest=character_manifest,
-            model=model,
             end_smooth_window_ms=end_smooth_window_ms,
             enable_volc_websearch=enable_volc_websearch,
             volc_websearch_type=volc_websearch_type,
             volc_websearch_api_key=volc_websearch_api_key,
             volc_websearch_no_result_message=volc_websearch_no_result_message,
-            modalities=modalities,
-            max_session_duration=max_session_duration,
             conn_options=conn_options,
         )
-        self._rag_fn = rag_fn
         self._http_session = http_session
         self._sessions = weakref.WeakSet[RealtimeSession]()
 
-    def update_options(
-        self,
-        *,
-        max_session_duration: NotGivenOr[float | None] = NOT_GIVEN,
-    ) -> None:
-        if utils.is_given(max_session_duration):
-            self._opts.max_session_duration = max_session_duration
+    @property
+    def model(self) -> str:
+        return _SEED_DUPLEX_MODEL
+
+    @property
+    def provider(self) -> str:
+        return "volcengine"
 
     def _ensure_http_session(self) -> aiohttp.ClientSession:
         if not self._http_session:
@@ -457,73 +302,99 @@ class RealtimeModel(llm.RealtimeModel):
         return self._http_session
 
     def session(self, *, turn_detection_disabled: bool = False) -> RealtimeSession:
-        # The Volcengine dialogue protocol owns turn detection and does not
-        # expose a session-level switch. Accept the Agents 1.6.9 keyword so
-        # the framework can create the session without a TypeError; the
-        # capability remains false, so external turn handling is unsupported.
+        # LiveKit passes this keyword even though SeedDuplex owns turn detection.
         sess = RealtimeSession(self, turn_detection_disabled=turn_detection_disabled)
         self._sessions.add(sess)
         return sess
 
-    async def aclose(self) -> None: ...
+    async def aclose(self) -> None:
+        await asyncio.gather(*(session.aclose() for session in self._sessions))
 
 
-class RealtimeSession(
-    llm.RealtimeSession[
-        Literal["volcengine_server_event_received", "volcengine_client_event_queued"]
-    ]
-):
-    """
-    A session for the volcengine Realtime API.
-
-    This class is used to interact with the volcengine Realtime API.
-    It is responsible for sending events to the volcengine Realtime API and receiving events from it.
-
-    It exposes two more events:
-    - volcengine_server_event_received: expose the raw server events from the OpenAI Realtime API
-    - volcengine_client_event_queued: expose the raw client events sent to the OpenAI Realtime API
-    """
+class RealtimeModel(SeedDuplex):
+    """Deprecated compatibility entry point for SeedDuplex."""
 
     def __init__(
         self,
-        realtime_model: RealtimeModel,
+        bot_name: str = "豆包",
+        speaking_style: str = "你的说话风格简洁明了，语速适中，语调自然。",
+        speaker: str = "zh_female_vv_jupiter_bigtts",
+        opening: str | None = None,
+        app_id: str | None = None,
+        access_token: str | None = None,
+        api_key: str | None = None,
+        system_role: str | None = None,
+        character_manifest: str | None = None,
+        model: Literal["O", "SC"] = "O",
+        end_smooth_window_ms: int = 500,
+        enable_volc_websearch: bool = False,
+        volc_websearch_type: Literal["web_summary", "web"] = "web_summary",
+        volc_websearch_api_key: str | None = None,
+        volc_websearch_no_result_message: str = "抱歉，我找不到相关信息。",
+        rag_fn: Callable[[str], str] | None = None,
+        audio_output: bool = True,
+        modalities: NotGivenOr[list[Literal["text", "audio"]]] = NOT_GIVEN,
+        http_session: aiohttp.ClientSession | None = None,
+        max_session_duration: NotGivenOr[float | None] = NOT_GIVEN,
+        conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS,
+    ) -> None:
+        warnings.warn(
+            "volcengine.RealtimeModel is deprecated. Use volcengine.SeedDuplex "
+            "and omit model, rag_fn, and max_session_duration.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        super().__init__(
+            bot_name=bot_name,
+            speaking_style=speaking_style,
+            speaker=speaker,
+            opening=opening,
+            app_id=app_id,
+            access_token=access_token,
+            api_key=api_key,
+            system_role=system_role,
+            character_manifest=character_manifest,
+            end_smooth_window_ms=end_smooth_window_ms,
+            enable_volc_websearch=enable_volc_websearch,
+            volc_websearch_type=volc_websearch_type,
+            volc_websearch_api_key=volc_websearch_api_key,
+            volc_websearch_no_result_message=volc_websearch_no_result_message,
+            audio_output=audio_output,
+            modalities=modalities,
+            http_session=http_session,
+            conn_options=conn_options,
+        )
+
+    def update_options(
+        self, *, max_session_duration: NotGivenOr[float | None] = NOT_GIVEN
+    ) -> None:
+        """Accept the former session limit for callers of the compatibility API."""
+
+
+class RealtimeSession(llm.RealtimeSession):
+    """One WebSocket session with Volcengine SeedDuplex."""
+
+    def __init__(
+        self,
+        realtime_model: SeedDuplex,
         *,
         turn_detection_disabled: bool = False,
     ) -> None:
         super().__init__(realtime_model)
-        self._realtime_model: RealtimeModel = realtime_model
+        self._realtime_model: SeedDuplex = realtime_model
         # Keep a session-local copy for API compatibility and future provider
         # support. Volcengine currently has no turn_detection field to alter.
         self._opts = replace(realtime_model._opts)
-        self._turn_detection_disabled = turn_detection_disabled
         self._tools = llm.ToolContext.empty()
         self._msg_ch = utils.aio.Chan[rtc.AudioFrame | dict]()
         self._input_resampler: rtc.AudioResampler | None = None
         self.session_id = str(uuid.uuid4())
-
-        self._instructions: str | None = None
-        self._main_atask = asyncio.create_task(
-            self._main_task(), name="RealtimeSession._main_task"
-        )
-
-        self._response_created_futures: dict[
-            str, asyncio.Future[llm.GenerationCreatedEvent]
-        ] = {}
-        self._item_delete_future: dict[str, asyncio.Future] = {}
-        self._item_create_future: dict[str, asyncio.Future] = {}
 
         self._current_generation: _ResponseGeneration | None = None
         self._current_generation_event: llm.GenerationCreatedEvent | None = None
         self._current_item: _MessageGeneration | None = None
         self._remote_chat_ctx = llm.remote_chat_context.RemoteChatContext()
         self._chat_ctx = llm.ChatContext.empty()
-        self._is_opening = False
-        self._first_tts_response = True
-        self._first_llm_response = True
-        self._first_llm_sentence = True
-
-        self._update_chat_ctx_lock = asyncio.Lock()
-        self._update_fnc_ctx_lock = asyncio.Lock()
 
         # The duplex protocol recommends 20 ms packets (640 bytes at 16 kHz).
         self._bstream = utils.audio.AudioByteStream(
@@ -531,14 +402,16 @@ class RealtimeSession(
             self._realtime_model._opts.num_channels,
             samples_per_channel=16000 // 50,
         )
-        self._pushed_duration_s: float = (
-            0  # duration of audio pushed to the OpenAI Realtime API
-        )
+        self._pushed_duration_s = 0.0
         self._audio_muted = False
         self._input_transcripts: dict[str, str] = {}
         self._sent_user_item_ids: set[str] = set()
+        self._sent_tool_call_ids: set[str] = set()
         self._usage = RealtimeUsage()
         self._estimated_cost_cny = 0.0
+        self._main_atask = asyncio.create_task(
+            self._main_task(), name="SeedDuplex._main_task"
+        )
 
     def send_event(self, event: rtc.AudioFrame | dict) -> None:
         with contextlib.suppress(utils.aio.channel.ChanClosed):
@@ -558,19 +431,17 @@ class RealtimeSession(
 
     @utils.log_exceptions(logger=logger)
     async def _main_task(self) -> None:
-        logger.info("start realtime main task")
-        # while not self._msg_ch.closed:
-        ws_conn = await self._create_ws_conn()
-
+        ws_conn = None
         try:
+            ws_conn = await self._create_ws_conn()
             await self._run_ws(ws_conn)
-
         except Exception as e:
-            logger.error("realtime main task error", exc_info=e)
             self._emit_error(e, recoverable=False)
-            raise e
-        logger.info("realtime main task break")
-        # break
+            raise
+        finally:
+            self._close_generation()
+            if ws_conn is not None:
+                await ws_conn.close()
 
     async def _create_ws_conn(self) -> aiohttp.ClientWebSocketResponse:
         headers = self._realtime_model._opts.get_ws_headers()
@@ -593,287 +464,20 @@ class RealtimeSession(
                 ) from exc
             raise
 
-    async def _run_ws_legacy(self, ws_conn: aiohttp.ClientWebSocketResponse) -> None:
-        closing = False
-        logger.info("start connection")
-        start_connection_request = bytearray(generate_header())
-        start_connection_request.extend(int(1).to_bytes(4, "big"))
-        payload_bytes = str.encode("{}")
-        payload_bytes = gzip.compress(payload_bytes)
-        start_connection_request.extend((len(payload_bytes)).to_bytes(4, "big"))
-        start_connection_request.extend(payload_bytes)
-        await ws_conn.send_bytes(start_connection_request)
-        _ = await ws_conn.receive_bytes()
-
-        logger.info("start session")
-        await self._start_session(ws_conn=ws_conn, dialog_id=self.session_id)
-
-        if self._realtime_model._opts.opening is not None:
-            self._is_opening = True
-            payload = {
-                "content": self._realtime_model._opts.opening,
-            }
-            hello_request = bytearray(generate_header())
-            hello_request.extend(int(300).to_bytes(4, "big"))
-            payload_bytes = str.encode(json.dumps(payload))
-            payload_bytes = gzip.compress(payload_bytes)
-            hello_request.extend((len(self.session_id)).to_bytes(4, "big"))
-            hello_request.extend(str.encode(self.session_id))
-            hello_request.extend((len(payload_bytes)).to_bytes(4, "big"))
-            hello_request.extend(payload_bytes)
-            await ws_conn.send_bytes(hello_request)
-            self._is_opening = True
-            logger.info("send hello request")
-
-            self._current_generation = _ResponseGeneration(
-                message_ch=utils.aio.Chan(),
-                function_ch=utils.aio.Chan(),
-                messages={},
-                _created_timestamp=time.time(),
-                _done_fut=asyncio.Future(),
-            )
-
-            generation_ev = llm.GenerationCreatedEvent(
-                message_stream=self._current_generation.message_ch,
-                function_stream=self._current_generation.function_ch,
-                user_initiated=False,
-            )
-            self.emit("generation_created", generation_ev)
-            item_id = utils.shortuuid()
-            modalities_fut: asyncio.Future[list[Literal["text", "audio"]]] = (
-                asyncio.Future()
-            )
-            self._current_item = _MessageGeneration(
-                message_id=item_id,
-                text_ch=utils.aio.Chan(),
-                audio_ch=utils.aio.Chan(),
-                modalities=modalities_fut,
-            )
-            if not self._realtime_model.capabilities.audio_output:
-                self._current_item.audio_ch.close()
-                self._current_item.modalities.set_result(["text"])  # type: ignore[union-attr]
-            else:
-                self._current_item.modalities.set_result(["audio", "text"])  # type: ignore[union-attr]
-
-            self._current_generation.message_ch.send_nowait(
-                llm.MessageGeneration(
-                    message_id=item_id,
-                    text_stream=self._current_item.text_ch,
-                    audio_stream=self._current_item.audio_ch,
-                    modalities=self._current_item.modalities,
-                )
-            )
-
-        @utils.log_exceptions(logger=logger)
-        async def _send_task() -> None:
-            nonlocal closing
-            async for frame in self._msg_ch:
-                try:
-                    task_request = bytearray(
-                        generate_header(
-                            message_type=CLIENT_AUDIO_ONLY_REQUEST,
-                            serial_method=NO_SERIALIZATION,
-                        )
-                    )
-                    task_request.extend(int(200).to_bytes(4, "big"))
-                    task_request.extend((len(self.session_id)).to_bytes(4, "big"))
-                    task_request.extend(str.encode(self.session_id))
-                    payload_bytes = gzip.compress(frame.data.tobytes())
-                    task_request.extend(
-                        (len(payload_bytes)).to_bytes(4, "big")
-                    )  # payload size(4 bytes)
-                    task_request.extend(payload_bytes)
-                    await ws_conn.send_bytes(task_request)
-
-                except Exception:
-                    logger.error("send task error", exc_info=True)
-                    break
-
-            closing = True
-            await ws_conn.close()
-
-        @utils.log_exceptions(logger=logger)
-        async def _recv_task() -> None:
-            while True:
-                try:
-                    msg = await ws_conn.receive()
-                    if msg.data is None:
-                        continue
-                    response = parse_response(msg.data)
-                    event = response.get("event")
-                    if event == 450:  # ASRInfo
-                        self.emit("input_speech_started", llm.InputSpeechStartedEvent())
-                        logger.info("transcription start")
-                    elif event == 451:  # ASRResponse
-                        response = response["payload_msg"]
-                        transcription = response["results"][0]["alternatives"][0][
-                            "text"
-                        ]
-                        is_final = not response["results"][0]["is_interim"]
-                        if is_final:
-                            item_id = utils.shortuuid()
-                            self.emit(
-                                "input_audio_transcription_completed",
-                                llm.InputTranscriptionCompleted(
-                                    item_id=item_id,
-                                    transcript=transcription,
-                                    is_final=True,
-                                ),
-                            )
-                            if self._current_generation is None:
-                                self._current_generation = _ResponseGeneration(
-                                    message_ch=utils.aio.Chan(),
-                                    function_ch=utils.aio.Chan(),
-                                    messages={},
-                                    _created_timestamp=time.time(),
-                                    _done_fut=asyncio.Future(),
-                                )
-
-                                generation_ev = llm.GenerationCreatedEvent(
-                                    message_stream=self._current_generation.message_ch,
-                                    function_stream=self._current_generation.function_ch,
-                                    user_initiated=False,
-                                )
-
-                                self.emit("generation_created", generation_ev)
-                                item_id = utils.shortuuid()
-                                modalities_fut: asyncio.Future[
-                                    list[Literal["text", "audio"]]
-                                ] = asyncio.Future()
-                                self._current_item = _MessageGeneration(
-                                    message_id=item_id,
-                                    text_ch=utils.aio.Chan(),
-                                    audio_ch=utils.aio.Chan(),
-                                    modalities=modalities_fut,
-                                )
-                                if not self._realtime_model.capabilities.audio_output:
-                                    self._current_item.audio_ch.close()
-                                    self._current_item.modalities.set_result(["text"])  # type: ignore[union-attr]
-                                else:
-                                    self._current_item.modalities.set_result(
-                                        ["audio", "text"]
-                                    )  # type: ignore[union-attr]
-                                self._current_generation.message_ch.send_nowait(
-                                    llm.MessageGeneration(
-                                        message_id=item_id,
-                                        text_stream=self._current_item.text_ch,
-                                        audio_stream=self._current_item.audio_ch,
-                                        modalities=self._current_item.modalities,
-                                    )
-                                )
-
-                    elif event == 459:  # ASREnd
-                        logger.info("transcription end")
-                        self.emit(
-                            "input_speech_stopped",
-                            llm.InputSpeechStoppedEvent(
-                                user_transcription_enabled=False
-                            ),
-                        )
-                        if self._realtime_model._rag_fn is not None:
-                            logger.info("rag start")
-                            rag_result = self._realtime_model._rag_fn(transcription)
-                            payload = {
-                                "external_rag": rag_result,
-                            }
-                            payload_bytes = str.encode(json.dumps(payload))
-                            payload_bytes = gzip.compress(payload_bytes)
-                            chat_rag_text_request = bytearray(generate_header())
-                            chat_rag_text_request.extend(int(502).to_bytes(4, "big"))
-                            chat_rag_text_request.extend(
-                                (len(self.session_id)).to_bytes(4, "big")
-                            )
-                            chat_rag_text_request.extend(str.encode(self.session_id))
-                            chat_rag_text_request.extend(
-                                (len(payload_bytes)).to_bytes(4, "big")
-                            )
-                            chat_rag_text_request.extend(payload_bytes)
-                            await ws_conn.send_bytes(chat_rag_text_request)
-                            logger.info("rag end")
-                        logger.info("llm start")
-                        logger.info("tts start")
-
-                    elif event == 352:  # TTSResponse
-                        if self._first_tts_response:
-                            logger.info("llm first sentence")
-                            logger.info("tts first response")
-                            self._first_tts_response = False
-                        audio_bytes = response[
-                            "payload_msg"
-                        ]  # 原始为float32，需要转为int16
-                        audio = np.frombuffer(audio_bytes, dtype=np.float32)
-                        # 裁剪到 [-1.0, 1.0]，避免溢出
-                        audio = np.clip(audio, -1.0, 1.0)
-                        audio = (audio * 32767).astype(np.int16)
-                        audio_bytes = audio.tobytes()
-                        self._current_item.audio_ch.send_nowait(
-                            rtc.AudioFrame(
-                                data=audio_bytes,
-                                sample_rate=self._realtime_model._opts.sample_rate,
-                                num_channels=1,
-                                samples_per_channel=len(audio_bytes) // 2,
-                            )
-                        )
-                    elif event == 350:  # TTSSentenceStart
-                        pass
-                    elif event == 351:  # TTSSentenceEnd
-                        pass
-                    elif event == 359:  # TTSEnded
-                        logger.info("tts end")
-                        self._current_item.audio_ch.close()
-                        if self._is_opening:
-                            self._current_item.text_ch.send_nowait(
-                                self._realtime_model._opts.opening
-                            )
-                            self._current_item.text_ch.close()
-                            self._is_opening = False
-                        self._current_generation.message_ch.close()
-                        self._current_generation.function_ch.close()
-                        self._current_generation = None
-                        self._first_tts_response = True
-                    elif event == 550:  # 模型回复的文本内容
-                        if self._first_llm_response:
-                            logger.info("llm first response")
-                            self._first_llm_response = False
-                        text = response["payload_msg"]["content"]
-                        self._current_item.text_ch.send_nowait(text)
-                    elif event == 559:  # 模型回复文本结束事件
-                        logger.info("llm end")
-                        self._current_item.text_ch.close()
-                        self._first_llm_response = True
-                    else:
-                        pass
-                except Exception:
-                    logger.error("recv task error", exc_info=True)
-                    break
-
-        tasks = [
-            asyncio.create_task(_recv_task(), name="_recv_task"),
-            asyncio.create_task(_send_task(), name="_send_task"),
-        ]
-        try:
-            done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-            for task in done:
-                task.result()
-
-        finally:
-            await utils.aio.cancel_and_wait(*tasks)
-            await ws_conn.close()
-
     async def _run_ws(self, ws_conn: aiohttp.ClientWebSocketResponse) -> None:
         async def send(event: dict) -> None:
             await ws_conn.send_str(
                 json.dumps(event, ensure_ascii=False, separators=(",", ":"))
             )
 
-        opts = self._realtime_model._opts
+        opts = self._opts
         await send(
             {
                 "type": "session.create",
                 "event_id": utils.shortuuid("event_"),
                 "session": {
                     "id": self.session_id,
-                    "model": "1.2.6.1",
+                    "model": self._realtime_model.model,
                     "instructions": opts.system_role or "",
                     "audio": {
                         "input": {"format": {"type": "pcm", "rate": 16000}},
@@ -883,11 +487,10 @@ class RealtimeSession(
                         },
                     },
                 },
-                "extension": opts.get_start_session_reqs(self.session_id),
+                "extension": opts.get_session_extensions(self.session_id),
             }
         )
-        while True:
-            msg = await ws_conn.receive()
+        async for msg in ws_conn:
             if msg.type not in (aiohttp.WSMsgType.TEXT, aiohttp.WSMsgType.BINARY):
                 continue
             event = json.loads(
@@ -898,6 +501,8 @@ class RealtimeSession(
                 break
             if event.get("type") == "error":
                 raise RuntimeError(event)
+        else:
+            raise llm.RealtimeError("SeedDuplex closed before session.created")
 
         if opts.opening:
             self._ensure_generation()
@@ -960,6 +565,8 @@ class RealtimeSession(
                 elif kind == "response.output_text.done" and self._current_item:
                     self._current_item.text_ch.close()
                 elif kind == "response.output_audio.delta":
+                    if not self._realtime_model.capabilities.audio_output:
+                        continue
                     self._ensure_generation()
                     if self._current_generation._first_token_timestamp is None:
                         self._current_generation._first_token_timestamp = time.time()
@@ -983,18 +590,9 @@ class RealtimeSession(
                             )
                         )
                 elif kind == "response.output_audio.done":
-                    if self._current_item:
-                        # Some 3.0 responses do not emit
-                        # response.output_text.done. Audio is the authoritative
-                        # end-of-turn signal, so close both streams here.
-                        self._current_item.text_ch.close()
-                        self._current_item.audio_ch.close()
-                    if self._current_generation:
-                        self._current_generation.message_ch.close()
-                        self._current_generation.function_ch.close()
-                        self._current_generation = None
-                        self._current_generation_event = None
-                        self._current_item = None
+                    self._close_generation()
+                elif kind == "response.canceled":
+                    self._close_generation(discard_audio=True)
                 elif kind == "response.done":
                     self._handle_response_done(event)
 
@@ -1019,14 +617,13 @@ class RealtimeSession(
                 task.result()
         finally:
             await utils.aio.cancel_and_wait(*tasks)
-            await ws_conn.close()
 
     def _ensure_generation(self) -> llm.GenerationCreatedEvent:
         if self._current_generation is not None:
             assert self._current_generation_event is not None
             return self._current_generation_event
         generation = _ResponseGeneration(
-            utils.aio.Chan(), utils.aio.Chan(), {}, asyncio.Future(), time.time()
+            utils.aio.Chan(), utils.aio.Chan(), time.time()
         )
         self._current_generation = generation
         generation_event = llm.GenerationCreatedEvent(
@@ -1038,7 +635,7 @@ class RealtimeSession(
         self.emit("generation_created", generation_event)
         modalities = asyncio.Future[list[Literal["text", "audio"]]]()
         self._current_item = _MessageGeneration(
-            utils.shortuuid(), utils.aio.Chan(), utils.aio.Chan(), modalities=modalities
+            utils.shortuuid(), utils.aio.Chan(), utils.aio.Chan()
         )
         if self._realtime_model.capabilities.audio_output:
             modalities.set_result(["audio", "text"])
@@ -1115,90 +712,27 @@ class RealtimeSession(
                     image_tokens=0,
                 ),
                 metadata=Metadata(
-                    model_name="1.2.6.1",
+                    model_name=self._realtime_model.model,
                     model_provider=self._realtime_model.provider,
                 ),
             ),
         )
-        if self._current_item:
-            with contextlib.suppress(Exception):
-                self._current_item.text_ch.close()
-            with contextlib.suppress(Exception):
-                self._current_item.audio_ch.close()
-        if generation:
-            generation.message_ch.close()
-            generation.function_ch.close()
+        self._close_generation()
+
+    def _close_generation(self, *, discard_audio: bool = False) -> None:
+        if self._current_item is not None:
+            self._current_item.text_ch.close()
+            audio = self._current_item.audio_ch
+            if discard_audio:
+                while not audio.empty():
+                    audio.recv_nowait()
+            audio.close()
+        if self._current_generation is not None:
+            self._current_generation.message_ch.close()
+            self._current_generation.function_ch.close()
         self._current_item = None
         self._current_generation = None
         self._current_generation_event = None
-
-    def _create_session_update_event(self):
-        pass
-
-    async def chat_tts_text(
-        self,
-        start: bool,
-        end: bool,
-        content: str,
-        ws_conn: aiohttp.ClientWebSocketResponse,
-    ) -> None:
-        """发送Chat TTS Text消息"""
-        payload = {
-            "start": start,
-            "end": end,
-            "content": content,
-        }
-        logger.info("ChatTTSTextRequest")
-        payload_bytes = str.encode(json.dumps(payload))
-        payload_bytes = gzip.compress(payload_bytes)
-
-        chat_tts_text_request = bytearray(generate_header())
-        chat_tts_text_request.extend(int(500).to_bytes(4, "big"))
-        chat_tts_text_request.extend((len(self.session_id)).to_bytes(4, "big"))
-        chat_tts_text_request.extend(str.encode(self.session_id))
-        chat_tts_text_request.extend((len(payload_bytes)).to_bytes(4, "big"))
-        chat_tts_text_request.extend(payload_bytes)
-        await ws_conn.send_bytes(chat_tts_text_request)
-
-    async def _start_session(
-        self, ws_conn: aiohttp.ClientWebSocketResponse, dialog_id: str
-    ) -> None:
-        request_params = self._realtime_model._opts.get_start_session_reqs(
-            dialog_id=dialog_id
-        )
-        payload_bytes = str.encode(json.dumps(request_params))
-        payload_bytes = gzip.compress(payload_bytes)
-        start_session_request = bytearray(generate_header())
-        start_session_request.extend(int(100).to_bytes(4, "big"))
-        start_session_request.extend((len(self.session_id)).to_bytes(4, "big"))
-        start_session_request.extend(str.encode(self.session_id))
-        start_session_request.extend((len(payload_bytes)).to_bytes(4, "big"))
-        start_session_request.extend(payload_bytes)
-        await ws_conn.send_bytes(start_session_request)
-        _ = await ws_conn.receive_bytes()
-
-    async def _finish_session(self, ws_conn: aiohttp.ClientWebSocketResponse) -> None:
-        finish_session_request = bytearray(generate_header())
-        finish_session_request.extend(int(102).to_bytes(4, "big"))
-        payload_bytes = str.encode("{}")
-        payload_bytes = gzip.compress(payload_bytes)
-        finish_session_request.extend((len(self.session_id)).to_bytes(4, "big"))
-        finish_session_request.extend(str.encode(self.session_id))
-        finish_session_request.extend((len(payload_bytes)).to_bytes(4, "big"))
-        finish_session_request.extend(payload_bytes)
-        await ws_conn.send_bytes(finish_session_request)
-
-    async def _finish_connection(
-        self, ws_conn: aiohttp.ClientWebSocketResponse
-    ) -> None:
-        finish_connection_request = bytearray(generate_header())
-        finish_connection_request.extend(int(2).to_bytes(4, "big"))
-        payload_bytes = str.encode("{}")
-        payload_bytes = gzip.compress(payload_bytes)
-        finish_connection_request.extend((len(payload_bytes)).to_bytes(4, "big"))
-        finish_connection_request.extend(payload_bytes)
-        await ws_conn.send_bytes(finish_connection_request)
-        _ = await ws_conn.receive_bytes()
 
     @property
     def chat_ctx(self) -> llm.ChatContext:
@@ -1225,12 +759,17 @@ class RealtimeSession(
             )
 
     async def update_tools(self, tools: list[llm.Tool]) -> None:
+        self._set_tools(tools)
+
+    def _set_tools(self, tools: list[llm.Tool]) -> None:
         self._tools = llm.ToolContext(tools)
         self._send_json_event(
             {
                 "type": "session.update",
                 "event_id": utils.shortuuid("event_"),
-                "session": {"tools": self._tools.parse_function_tools("openai")},
+                "session": {
+                    "tools": self._tools.parse_function_tools("openai.responses")
+                },
             }
         )
 
@@ -1238,7 +777,24 @@ class RealtimeSession(
         self._chat_ctx = chat_ctx.copy()
         self._remote_chat_ctx = llm.remote_chat_context.RemoteChatContext()
         items = []
+        tool_items = []
+        tool_call_ids: set[str] = set()
         for item in chat_ctx.items:
+            if item.type == "function_call_output":
+                if (
+                    item.call_id in self._sent_tool_call_ids
+                    or item.call_id in tool_call_ids
+                ):
+                    continue
+                tool_items.append(
+                    {
+                        "call_id": item.call_id,
+                        "role": "tool",
+                        "content": [{"type": "input_text", "text": item.output}],
+                    }
+                )
+                tool_call_ids.add(item.call_id)
+                continue
             if item.type != "message":
                 continue
             role = item.role
@@ -1263,11 +819,15 @@ class RealtimeSession(
                     "items": items,
                 }
             )
-
-    def _create_update_chat_ctx_events(self, chat_ctx: llm.ChatContext):
-        events = []
-
-        return events
+        if tool_items:
+            self._send_json_event(
+                {
+                    "type": "conversation.item.create",
+                    "event_id": utils.shortuuid("event_"),
+                    "items": tool_items,
+                }
+            )
+            self._sent_tool_call_ids.update(tool_call_ids)
 
     async def update_instructions(self, instructions: str) -> None:
         self._opts.system_role = instructions
@@ -1328,14 +888,7 @@ class RealtimeSession(
         """使用 3.0 Realtime 文本事件请求一轮回复。"""
         future = asyncio.get_running_loop().create_future()
         if utils.is_given(tools):
-            self._tools = llm.ToolContext(tools)
-            self._send_json_event(
-                {
-                    "type": "session.update",
-                    "event_id": utils.shortuuid("event_"),
-                    "session": {"tools": self._tools.parse_function_tools("openai")},
-                }
-            )
+            self._set_tools(tools)
         text = instructions
         user_item_id: str | None = None
         if not utils.is_given(text):
@@ -1382,21 +935,7 @@ class RealtimeSession(
         audio_end_ms: int,
         audio_transcript: NotGivenOr[str] = NOT_GIVEN,
     ) -> None:
-        if "audio" in modalities:
-            # 当前 volcengine 实时接口未暴露远端音频截断事件；占位以对齐接口
-            pass
-        elif utils.is_given(audio_transcript):
-            # 同步转写文本到远端会话上下文
-            chat_ctx = self.chat_ctx.copy()
-            if (idx := chat_ctx.index_by_id(message_id)) is not None:
-                new_item = copy.copy(chat_ctx.items[idx])
-                assert new_item.type == "message"
-
-                new_item.content = [audio_transcript]
-                chat_ctx.items[idx] = new_item
-                events = self._create_update_chat_ctx_events(chat_ctx)
-                for ev in events:
-                    self.send_event(ev)
+        """The SeedDuplex session has no remote truncation implementation."""
 
     async def aclose(self) -> None:
         self._send_json_event(

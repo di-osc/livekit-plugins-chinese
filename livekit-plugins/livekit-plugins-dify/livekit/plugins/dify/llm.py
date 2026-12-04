@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 from dataclasses import dataclass
@@ -10,6 +11,7 @@ import aiohttp
 from livekit.agents import (
     APIConnectionError,
     APIStatusError,
+    APITimeoutError,
     llm,
 )
 from livekit.agents.llm import ToolChoice
@@ -59,8 +61,7 @@ class LLM(llm.LLM):
 
         api_key (str | None): The Dify API key. Defaults to DIFY_API_KEY env var.
         api_base (str | None): The base URL for the Dify API. Defaults to https://api.dify.ai/v1.
-        temperature (float | None): The temperature for generation. Defaults to None.
-        conversation_id (str | None): The conversation ID to continue. Defaults to None.
+        user (str | None): The Dify user ID. Defaults to DIFY_USER or test_user.
         """
         super().__init__()
         self._session: Optional[aiohttp.ClientSession] = None
@@ -102,33 +103,20 @@ class LLM(llm.LLM):
         )
         if not last_message:
             raise ValueError("No user message found in chat context")
+        query = last_message.text_content
+        if not query:
+            raise ValueError("Dify requires a text message")
 
-        # Prepare the request payload
         payload = {
             "inputs": {},
-            "query": last_message.content[0],
+            "query": query,
             "response_mode": "streaming",
             "conversation_id": self._opts._conversation_id,
             "user": self._opts.user,
         }
-        # Create headers
-        headers = {
-            "Authorization": f"Bearer {self._opts.api_key}",
-            "Content-Type": "application/json",
-        }
-
-        # Create or reuse the session
-        if self._session is None:
-            self._session = aiohttp.ClientSession()
-        logger.info("llm start", extra={"query": last_message.content[0]})
-        # Create the stream
-        stream = self._session.post(
-            f"{self._opts.api_base}/chat-messages", headers=headers, json=payload
-        )
-
         return LLMStream(
             self,
-            dify_stream=stream,
+            payload=payload,
             chat_ctx=chat_ctx,
             conn_options=conn_options,
             tools=tools or [],
@@ -139,13 +127,18 @@ class LLM(llm.LLM):
         if self._session is None:
             self._session = aiohttp.ClientSession()
 
+    def _get_session(self) -> aiohttp.ClientSession:
+        self.ensure_session()
+        assert self._session is not None
+        return self._session
+
     async def get_parameters(self) -> Dict:
         """Get the parameters for the LLM"""
-        self.ensure_session()
-        res = await self._session.get(
+        async with self._get_session().get(
             url=self._opts.get_parameters_url(), headers=self._opts.get_headers()
-        )
-        return await res.json()
+        ) as response:
+            response.raise_for_status()
+            return await response.json()
 
     async def get_opening_words(self) -> str:
         """Get the introduction text for the LLM"""
@@ -154,13 +147,12 @@ class LLM(llm.LLM):
 
     async def is_chatable(self) -> bool:
         """Check if the LLM is chatable"""
-        url = self._opts.get_conversation_history_url()
-        url = f"{url}?&user={self._opts.user}"
-        self.ensure_session()
-        res = await self._session.get(url=url, headers=self._opts.get_headers())
-        if res.status != 200:
-            return False
-        return True
+        async with self._get_session().get(
+            self._opts.get_conversation_history_url(),
+            params={"user": self._opts.user},
+            headers=self._opts.get_headers(),
+        ) as response:
+            return response.status == 200
 
     async def required_inputs(self) -> bool:
         """Check if the LLM requires inputs"""
@@ -178,10 +170,14 @@ class LLM(llm.LLM):
             return required
 
     async def close(self) -> None:
-        """Close the LLM client and cleanup resources"""
-        if self._session is not None:
-            await self._session.close()
-            self._session = None
+        """Close the LLM client."""
+        await self.aclose()
+
+    async def aclose(self) -> None:
+        await super().aclose()
+        session, self._session = self._session, None
+        if session is not None:
+            await session.close()
 
     @classmethod
     def from_env(cls) -> LLM:
@@ -203,7 +199,7 @@ class LLMStream(llm.LLMStream):
         self,
         llm: LLM,
         *,
-        dify_stream: aiohttp.ClientResponse,
+        payload: dict[str, Any],
         chat_ctx: llm.ChatContext,
         conn_options: APIConnectOptions,
         tools: list[llm.Tool] | None = None,
@@ -211,27 +207,28 @@ class LLMStream(llm.LLMStream):
         super().__init__(
             llm, chat_ctx=chat_ctx, conn_options=conn_options, tools=tools or []
         )
-        self._awaitable_dify_stream = dify_stream
-        self._dify_stream: aiohttp.ClientResponse | None = None
+        self._payload = payload
         self._request_id: str = ""
         self._input_tokens = 0
         self._output_tokens = 0
 
     async def _run(self) -> None:
-        """Run the LLM stream"""
-        is_chatable = await self._llm.is_chatable()
-        required_inputs = await self._llm.required_inputs()
-        is_available = is_chatable and (not required_inputs)
-        if not is_available:
-            error_text = "Dify is not available"
-            raise APIConnectionError(error_text, retryable=False)
-
         retryable = True
-        first_response = True
         try:
-            if not self._dify_stream:
-                self._dify_stream = await self._awaitable_dify_stream
-            async with self._dify_stream as response:
+            if not await self._llm.is_chatable() or await self._llm.required_inputs():
+                raise APIConnectionError("Dify is not available", retryable=False)
+            opts = self._llm._opts
+            timeout = aiohttp.ClientTimeout(
+                sock_connect=self._conn_options.timeout,
+                sock_read=self._conn_options.timeout,
+            )
+            # LiveKit re-enters _run on retry, so each attempt needs its own POST.
+            async with self._llm._get_session().post(
+                f"{opts.api_base}/chat-messages",
+                headers=opts.get_headers(),
+                json=self._payload,
+                timeout=timeout,
+            ) as response:
                 if response.status != 200:
                     error_text = await response.text()
                     raise APIStatusError(
@@ -240,21 +237,20 @@ class LLMStream(llm.LLMStream):
                         body=error_text,
                     )
                 async for line in response.content:
-                    if line:
-                        try:
-                            line = line.decode("utf-8").strip()
-                            if line.startswith("data: "):
-                                data = json.loads(line[6:])
-                                chat_chunk = self._parse_event(data, self._llm._opts)
-                                if chat_chunk is not None:
-                                    self._event_ch.send_nowait(chat_chunk)
-                                    retryable = False
-                                    if first_response:
-                                        logger.info("llm first response")
-                                        first_response = False
-                        except Exception as e:
-                            logger.error(f"Error processing stream: {e}")
-                            continue
+                    if not line.startswith(b"data:"):
+                        continue
+                    data = json.loads(line[5:])
+                    if data.get("event") == "error":
+                        # The server accepted the chat request. Retrying could add
+                        # the same message to the conversation again.
+                        raise APIStatusError(
+                            f"Dify stream error: {data.get('message') or data.get('code')}",
+                            retryable=False,
+                        )
+                    chat_chunk = self._parse_event(data, opts)
+                    if chat_chunk is not None:
+                        self._event_ch.send_nowait(chat_chunk)
+                        retryable = False
 
                 # Send final usage stats
                 self._event_ch.send_nowait(
@@ -269,9 +265,13 @@ class LLMStream(llm.LLMStream):
                 )
                 logger.info("llm end")
 
-        except aiohttp.ClientError as e:
-            raise APIConnectionError(retryable=retryable) from e
-        except Exception as e:
+        except asyncio.TimeoutError as e:
+            raise APITimeoutError(retryable=retryable) from e
+        except aiohttp.ClientResponseError as e:
+            raise APIStatusError(
+                e.message, status_code=e.status, retryable=retryable
+            ) from e
+        except (aiohttp.ClientError, ValueError) as e:
             raise APIConnectionError(retryable=retryable) from e
 
     def _parse_event(

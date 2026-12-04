@@ -26,7 +26,7 @@ from livekit.agents.inference.interruption import (
     _OverlapSpeechStartedSentinel,
 )
 from livekit.plugins import duplexjev_detectors
-from livekit.plugins.duplexjev_detectors import interruption
+from livekit.plugins.duplexjev_detectors import interruption, turn_detector
 from livekit.plugins.duplexjev_detectors.client import (
     BARGE_IN_QUESTION,
     SAMPLE_RATE,
@@ -166,6 +166,40 @@ def test_turn_detector_matches_streaming_protocol() -> None:
     assert detector.questions[0]["text"] == TURN_QUESTION["en"]["text"]
 
 
+@pytest.mark.parametrize(
+    "agent_starts,agent_ends,expected_amplitudes",
+    [
+        (None, None, [1000, 2000, 3000]),
+        (10.5, 10.75, [3000]),
+        (10.5, None, [3000]),
+        (11.0, None, [1000, 2000, 3000]),
+    ],
+)
+def test_turn_audio_window_on_user_speech_resumption(
+    monkeypatch, agent_starts, agent_ends, expected_amplitudes
+) -> None:
+    now = 10.25
+    monkeypatch.setattr(turn_detector, "time", SimpleNamespace(time=lambda: now))
+    stream = duplexjev_detectors.TurnDetector(
+        api_url="http://127.0.0.1:9", trim_silence=False
+    ).stream()
+    stream.push_audio(_pcm(0.25, 500))
+    stream.push_audio(_pcm(0.25, 1000))
+    stream.on_start_of_user_speech(10.0, new_turn=True)
+    stream.on_end_of_user_speech(10.25)
+
+    if agent_starts is not None:
+        stream.on_start_of_agent_speech(agent_starts)
+    if agent_ends is not None:
+        stream.on_end_of_agent_speech(agent_ends)
+    stream.push_audio(_pcm(0.5, 2000))
+    stream.push_audio(_pcm(0.25, 3000))
+    now = 11.0
+    stream.on_start_of_user_speech(10.75, new_turn=False)
+
+    assert np.unique(stream._window()).tolist() == expected_amplitudes
+
+
 @pytest.mark.asyncio
 async def test_predict_sends_audio_and_assistant_text(
     caplog: pytest.LogCaptureFixture,
@@ -204,7 +238,7 @@ async def test_predict_sends_audio_and_assistant_text(
         )
         stream = detector.stream()
         stream.push_audio(_pcm(0.5))
-        stream.on_start_of_turn(0.0)
+        stream.on_start_of_user_speech(0.0, new_turn=True)
         event = await asyncio.wait_for(
             stream.predict(
                 _Chat([_Message("assistant", "上一句"), _Message("user", "嗯")])

@@ -257,7 +257,7 @@ class SynthesizeStream(tts.SynthesizeStream):
                         headers=self._opts.get_http_headers(),
                     ) as resp:
                         resp.raise_for_status()
-                        async for data in resp.content:
+                        async for data in resp.content.iter_any():
                             if first_response_spend is None:
                                 first_response_spend = time.perf_counter() - start_time
                                 logger.info(

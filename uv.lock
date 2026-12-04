@@ -18,7 +18,7 @@ members = [
     "livekit-plugins-flashtts",
     "livekit-plugins-volcengine",
 ]
-constraints = [{ name = "livekit-agents", specifier = "==1.9.0", index = "https://pypi.org/simple" }]
+constraints = [{ name = "livekit-agents", specifier = "==1.9.1", index = "https://pypi.org/simple" }]
 
 [[package]]
 name = "aiofiles"
@@ -1076,11 +1076,12 @@ wheels = [
 
 [[package]]
 name = "livekit-agents"
-version = "1.9.0"
+version = "1.9.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "aiofiles" },
     { name = "aiohttp" },
+    { name = "async-timeout", marker = "python_full_version < '3.11'" },
     { name = "av" },
     { name = "certifi" },
     { name = "click" },
@@ -1114,14 +1115,14 @@ dependencies = [
     { name = "typing-extensions" },
     { name = "watchfiles" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/a9/1a/7b6600ada047ad56a58ff45e5103550d718ba7ba5663f232301a71a7703f/livekit_agents-1.9.0.tar.gz", hash = "sha256:212d9e199525d4b8753cb93816b1fa1f67108a82927479d7ba0ef030d66f19c4", size = 2918288, upload-time = "2026-11-25T18:30:33.171Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/ec/f5/a51ecf12b7bad4110fd882cb0fd1d2102ae07b09f8af8d37e32cfa8974a2/livekit_agents-1.9.1.tar.gz", hash = "sha256:9649c1d4060ed1efb3b8370df293c2812388bf67f15487a23b3783961231f4f1", size = 2938794, upload-time = "2026-12-02T18:33:12.686Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/7f/39/5e9edcf75a6447e9031ab425dea3760b5b7187ea4d7ce970c3c044ae227b/livekit_agents-1.9.0-py3-none-any.whl", hash = "sha256:eb5232188b14007c8e1e43f29dbf9b15159a2effcb58dec7152f8bf9c27923dd", size = 3061187, upload-time = "2026-11-25T18:30:30.631Z" },
+    { url = "https://files.pythonhosted.org/packages/00/6b/93102f92ecead3e80102f928d9a37003759d52b58c1c3767f38b4b94a852/livekit_agents-1.9.1-py3-none-any.whl", hash = "sha256:0dd987d05f396b83e1afd298df114aecec7a8f11720d8954a7eb72df39617dcd", size = 3081487, upload-time = "2026-12-02T18:33:10.63Z" },
 ]
 
 [[package]]
 name = "livekit-api"
-version = "1.2.3"
+version = "2.0.1"
 source = { registry = "https://mirrors.aliyun.com/pypi/simple/" }
 dependencies = [
     { name = "aiohttp" },
@@ -1133,9 +1134,9 @@ dependencies = [
     { name = "pyjwt" },
     { name = "types-protobuf" },
 ]
-sdist = { url = "https://mirrors.aliyun.com/pypi/packages/a7/da/8bbe928a297f0a3498dc358080e830785a4007c525454e9c81568f22f25b/livekit_api-1.2.3.tar.gz", hash = "sha256:79d8604a9d2bd41ab8e53ddb43348f7e0b3bd145567be963018d24089faa5c74" }
+sdist = { url = "https://mirrors.aliyun.com/pypi/packages/65/91/3d59e712481fe8da8c7b6420655af4e405b05efa4d993e75817652c0a91e/livekit_api-2.0.1.tar.gz", hash = "sha256:7c6fba7f3a145c8f81481b43246c2d74110b7f3573d73288666935354d9b8427" }
 wheels = [
-    { url = "https://mirrors.aliyun.com/pypi/packages/f5/2d/b92adefa81fb4af96b60e7b5a781e452ff41902d13fd4ec774620da36740/livekit_api-1.2.3-py3-none-any.whl", hash = "sha256:9f832cf1ad2b6b41e4ef183cd8d6cfdc97967e0ef82d4e7c982db87ed86fc9da" },
+    { url = "https://mirrors.aliyun.com/pypi/packages/12/60/0a0616935560afa982a6b0e61fd065080faba6c9011af78f951979e73969/livekit_api-2.0.1-py3-none-any.whl", hash = "sha256:f843e727fe72bf6005ffec2506fc46a9aa5247c1509288f36182e77bedf929c6" },
 ]
 
 [[package]]
@@ -1225,7 +1226,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "aiohttp", specifier = ">=3.10.10" },
-    { name = "livekit-agents", specifier = ">=1.9.0,<1.10", index = "https://pypi.org/simple" },
+    { name = "livekit-agents", specifier = ">=1.9.1,<1.10", index = "https://pypi.org/simple" },
     { name = "osc-data", specifier = ">=0.2.2" },
     { name = "typing-extensions", specifier = ">=4.12.0" },
 ]
@@ -1269,7 +1270,7 @@ dependencies = [
 ]
 
 [package.metadata]
-requires-dist = [{ name = "livekit-agents", specifier = ">=1.9.0,<1.10", index = "https://pypi.org/simple" }]
+requires-dist = [{ name = "livekit-agents", specifier = ">=1.9.1,<1.10", index = "https://pypi.org/simple" }]
 
 [[package]]
 name = "livekit-plugins-duplexjev-detectors"
@@ -1284,7 +1285,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "aiohttp", specifier = ">=3.10.10" },
-    { name = "livekit-agents", specifier = ">=1.9.0,<1.10", index = "https://pypi.org/simple" },
+    { name = "livekit-agents", specifier = ">=1.9.1,<1.10", index = "https://pypi.org/simple" },
     { name = "numpy", specifier = ">=1.26" },
 ]
 
@@ -1299,7 +1300,7 @@ dependencies = [
 
 [package.metadata]
 requires-dist = [
-    { name = "livekit-agents", specifier = ">=1.9.0,<1.10", index = "https://pypi.org/simple" },
+    { name = "livekit-agents", specifier = ">=1.9.1,<1.10", index = "https://pypi.org/simple" },
     { name = "osc-data", specifier = ">=0.2.2" },
     { name = "pydantic" },
 ]
@@ -1318,7 +1319,7 @@ dependencies = [
 
 [package.metadata]
 requires-dist = [
-    { name = "livekit-agents", specifier = ">=1.9.0,<1.10", index = "https://pypi.org/simple" },
+    { name = "livekit-agents", specifier = ">=1.9.1,<1.10", index = "https://pypi.org/simple" },
     { name = "numpy" },
     { name = "openai", specifier = ">=1.75.0" },
     { name = "osc-data", specifier = "==0.2.2" },
@@ -1327,15 +1328,15 @@ requires-dist = [
 
 [[package]]
 name = "livekit-protocol"
-version = "1.1.32"
+version = "2.0.1"
 source = { registry = "https://mirrors.aliyun.com/pypi/simple/" }
 dependencies = [
     { name = "protobuf" },
     { name = "types-protobuf" },
 ]
-sdist = { url = "https://mirrors.aliyun.com/pypi/packages/3f/09/3fa7a365894c444773f32e9ef483b0c9e4642891c77b85174d130165a308/livekit_protocol-1.1.32.tar.gz", hash = "sha256:2b2af25d16e65da64b9b16fec8d773a66107bf9c22db58d1ede5f156f42c98a7" }
+sdist = { url = "https://mirrors.aliyun.com/pypi/packages/58/91/a82699753877b7a8278a64eb01e207c1c4ff504181ee07f28d3275b9b8de/livekit_protocol-2.0.1.tar.gz", hash = "sha256:4e81b7f416302e9cbecd986f802be212df54eb9be522a9fea991bc2d1c6bda7a" }
 wheels = [
-    { url = "https://mirrors.aliyun.com/pypi/packages/d3/9c/028db5523b4434f98a96079fe5bef51919e290d5ada830c207aec01db7f9/livekit_protocol-1.1.32-py3-none-any.whl", hash = "sha256:f86e104b7a84e743f7e382892d781df4f103eefdbfb24520359158f9c427e032" },
+    { url = "https://mirrors.aliyun.com/pypi/packages/56/90/a847d7b9b23fb8679d8afb476ca192440fb0ad3a71130f9bf4c6dc0cfa53/livekit_protocol-2.0.1-py3-none-any.whl", hash = "sha256:b9c2e647b7863be74d8320093c991b6f23610638ea83392054d2ac1804bba903" },
 ]
 
 [[package]]
