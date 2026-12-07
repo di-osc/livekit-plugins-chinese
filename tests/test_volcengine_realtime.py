@@ -67,6 +67,7 @@ def test_volcengine_realtime_session_config_is_v3_duplex() -> None:
     assert opts.format == "pcm_s16le"
     extensions = opts.get_session_extensions("dialog")
     assert extensions["dialog"]["dialog_id"] == "dialog"
+    assert "audit_response" not in extensions["dialog"]["extra"]
     assert extensions["tts"]["audio_config"] == {
         "channel": 1,
         "format": "pcm_s16le",
@@ -74,15 +75,13 @@ def test_volcengine_realtime_session_config_is_v3_duplex() -> None:
     }
 
 
-@pytest.mark.parametrize("old_model", ["O", "SC"])
-def test_volcengine_legacy_entry_point_warns_and_uses_seed_duplex(
-    old_model: str,
-) -> None:
-    with pytest.warns(DeprecationWarning, match="volcengine.SeedDuplex"):
-        model = volcengine.RealtimeModel(api_key="api-key", model=old_model)
-
+def test_volcengine_realtime_model_exports() -> None:
+    assert {"SeedDuplex", "SeedRealtime", "RealtimeModel"} <= set(volcengine.__all__)
+    with pytest.warns(DeprecationWarning, match="SeedDuplex"):
+        model = volcengine.RealtimeModel(api_key="api-key", model="SC", max_session_duration=10.0)
     assert isinstance(model, volcengine.SeedDuplex)
     assert model.model == "1.2.6.1"
+    assert model.update_options(max_session_duration=30.0) is None
 
 
 def test_seed_duplex_does_not_log_search_credentials(caplog) -> None:
@@ -118,8 +117,12 @@ async def test_seed_duplex_wire_model_and_canceled_response(audio_output: bool) 
 
     ws = WebSocket()
     http_session = SimpleNamespace(ws_connect=AsyncMock(return_value=ws))
+    audit_response = "这个问题，咱们换个话题吧。"
     model = volcengine.SeedDuplex(
-        api_key="api-key", http_session=http_session, audio_output=audio_output
+        api_key="api-key",
+        http_session=http_session,
+        audio_output=audio_output,
+        audit_response=audit_response,
     )
     assert model.capabilities.audio_output is audio_output
     session = model.session()
@@ -128,6 +131,9 @@ async def test_seed_duplex_wire_model_and_canceled_response(audio_output: bool) 
         await asyncio.wait_for(request_sent.wait(), 1)
         assert sent[0]["type"] == "session.create"
         assert sent[0]["session"]["model"] == "1.2.6.1"
+        dialog_extra = sent[0]["extension"]["dialog"]["extra"]
+        assert dialog_extra["audit_response"] == audit_response
+        assert dialog_extra["strict_audit"] is False
         incoming.put_nowait({"type": "session.created", "session": {"id": "session"}})
         incoming.put_nowait({"type": "response.output_audio.delta", "delta": "AAA="})
         incoming.put_nowait({"type": "response.output_text.delta", "delta": "first"})

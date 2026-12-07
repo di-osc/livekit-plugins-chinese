@@ -4,6 +4,7 @@ on:
   push:
     tags:
       - "v*"
+      - "volcengine-v*"
 
 concurrency:
   group: release-${{ github.ref }}
@@ -34,38 +35,44 @@ jobs:
           python scripts/check_livekit_agents_dependency.py
           uv lock --check
 
-      - name: Validate package versions
+      - name: Validate versions and build plugin packages
         shell: bash
         run: |
           set -euo pipefail
 
-          release_version="${GITHUB_REF_NAME#v}"
-          if [[ -z "${release_version}" || "${release_version}" == "${GITHUB_REF_NAME}" ]]; then
-            echo "::error::Release tag must use the v<version> format."
+          case "${GITHUB_REF_NAME}" in
+            volcengine-v*)
+              release_version="${GITHUB_REF_NAME#volcengine-v}"
+              package_dirs=(livekit-plugins/livekit-plugins-volcengine)
+              ;;
+            v*)
+              release_version="${GITHUB_REF_NAME#v}"
+              package_dirs=(livekit-plugins/*)
+              ;;
+            *)
+              echo "::error::Expected a v<version> or volcengine-v<version> release tag."
+              exit 1
+              ;;
+          esac
+          if [[ -z "${release_version}" ]]; then
+            echo "::error::Release tag is missing a package version."
             exit 1
           fi
 
-          for version_file in livekit-plugins/*/livekit/plugins/*/version.py; do
-            package_version="$(sed -n 's/^__version__ = "\([^"]*\)"/\1/p' "${version_file}")"
-            if [[ "${package_version}" != "${release_version}" ]]; then
-              echo "::error file=${version_file}::Package version ${package_version:-<missing>} does not match tag ${GITHUB_REF_NAME}."
-              exit 1
-            fi
-          done
-
-      - name: Build plugin packages
-        shell: bash
-        run: |
-          set -euo pipefail
           mkdir -p "${GITHUB_WORKSPACE}/dist"
-
-          for package_dir in livekit-plugins/*; do
-            if [[ -f "${package_dir}/pyproject.toml" ]]; then
-              (
-                cd "${package_dir}"
-                uv build --out-dir "${GITHUB_WORKSPACE}/dist"
-              )
-            fi
+          for package_dir in "${package_dirs[@]}"; do
+            [[ -f "${package_dir}/pyproject.toml" ]] || continue
+            for version_file in "${package_dir}"/livekit/plugins/*/version.py; do
+              package_version="$(sed -n 's/^__version__ = "\([^"]*\)"/\1/p' "${version_file}")"
+              if [[ "${package_version}" != "${release_version}" ]]; then
+                echo "::error file=${version_file}::Package version ${package_version:-<missing>} does not match tag ${GITHUB_REF_NAME}."
+                exit 1
+              fi
+            done
+            (
+              cd "${package_dir}"
+              uv build --out-dir "${GITHUB_WORKSPACE}/dist"
+            )
           done
 
       - name: Upload distributions

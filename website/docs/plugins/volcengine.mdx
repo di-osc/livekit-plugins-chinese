@@ -8,6 +8,7 @@ menu:
   - ['环境变量', 'env']
   - ['STT + LLM + TTS', 'pipeline']
   - ['SeedDuplex', 'realtime']
+  - ['Seed-Realtime', 'seed-realtime']
   - ['旧接口迁移', 'models']
   - ['参数速查', 'reference']
 ---
@@ -18,6 +19,7 @@ menu:
 - TTS：豆包语音合成，支持 Seed TTS 1.0、2.0 及对应声音复刻资源。
 - LLM：火山方舟文本模型，默认模型为 `doubao-seed-2-0-lite-260215`。
 - 实时全双工语音通过 `SeedDuplex` 接入豆包实时语音模型 3.0。
+- 实时音视频对话通过 `SeedRealtime` 接入豆包实时音视频模型 1.0。
 
 ## 安装与开通 {id="setup"}
 
@@ -47,8 +49,8 @@ VOLCENGINE_REALTIME_API_KEY=your-realtime-api-key
 # VOLCENGINE_TTS_RESOURCE_ID=your-tts-resource-id
 ```
 
-SeedDuplex 纯语音和 Seed-Realtime 音视频示例都可使用已开通对应服务的豆包语音 API Key。
-Seed-Realtime 音视频示例仅支持 API Key 鉴权。
+SeedDuplex 和 Seed-Realtime 可使用已开通对应服务的豆包语音 API Key。
+Seed-Realtime 仅支持 API Key 鉴权。
 
 ## STT + LLM + TTS {id="pipeline"}
 
@@ -104,11 +106,47 @@ session = AgentSession(
 80 元/百万 Token、输出音频 300 元/百万 Token。日志中的估算不包含免费额度、折扣或
 商务协议价，最终费用以火山引擎账单为准。
 
+## Seed-Realtime {id="seed-realtime"}
+
+```python
+from livekit.agents import Agent, AgentSession, room_io
+from livekit.plugins import volcengine
+
+model = volcengine.SeedRealtime(opening="你好，你可以边说话边给我看画面。")
+session = AgentSession(
+    llm=model,
+    turn_handling={"turn_detection": "realtime_llm"},
+    video_sampler=None,
+)
+model.bind_agent_session(session)
+
+await session.start(
+    room=ctx.room,
+    agent=Agent(instructions="用中文回答用户的问题，并结合可用的画面。"),
+    room_options=room_io.RoomOptions(video_input=True),
+)
+```
+
+设置已开通 Seed-Realtime 服务的 `VOLCENGINE_REALTIME_API_KEY`，或传入 `api_key=`。
+可用 `speaker=` 指定音色，`opening=` 设置由火山播报的开场白。插件连接
+`wss://openspeech.bytedance.com/api/v3/realtime`，使用模型 `1.3.0.0`。
+
+用 `SeedRealtime(audit_response="咱们换个话题吧。")` 可自定义用户请求命中火山安全审核时的回复。
+
+在房间开启麦克风和摄像头即可对话。模型接收 16 kHz 单声道 PCM 和最多每秒 2 张
+JPEG 帧，返回 24 kHz 单声道语音和文本。启动前调用 `bind_agent_session()`，收到火山的
+`response.canceled` 时会清除 LiveKit 中正在播放的回复。音频和视频事件见[火山官方协议](https://docs.volcengine.com/docs/doubao-voice/seedrealtime?lang=zh)。
+
+仓库示例 `examples/volcengine_seed_realtime_agent.py` 可用
+`uv run --all-packages python examples/volcengine_seed_realtime_agent.py dev` 启动。
+启动后将 `volcengine-seed-realtime` Agent 调度到房间。
+
 ## 旧接口迁移 {id="models"}
 
-将 `volcengine.RealtimeModel(...)` 换成 `volcengine.SeedDuplex(...)`，并移除
-`model`、`rag_fn` 和 `max_session_duration`。旧入口在实例化时发出弃用提示，
-其中 `model="O"` 和 `model="SC"` 都使用同一个 SeedDuplex 模型。
+旧的 `volcengine.RealtimeModel(...)` 入口已弃用，仍可用于兼容。新的纯语音代码请用
+`volcengine.SeedDuplex(...)`，并删除 `model`、`rag_fn` 和 `max_session_duration` 参数，
+以及通过 `update_options(max_session_duration=...)` 设置会话时长的旧调用。
+需要摄像头画面的会话使用 `volcengine.SeedRealtime(...)`。
 
 ## 参数速查 {id="reference"}
 
