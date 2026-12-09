@@ -40,3 +40,5 @@
 | Dify | ❎ | ❎ | ✅ | ❎ | ❎ | ❎ | ❎ | [点击这里](livekit-plugins/livekit-plugins-dify) |
 | FlashTTS | ❎ | ✅ | ❎ | ❎ | ❎ | ❎ | ❎ | [点击这里](livekit-plugins/livekit-plugins-flashtts) |
 | DuplexJev | ❎ | ❎ | ❎ | ❎ | ❎ | ✅ | ✅ | [点击这里](livekit-plugins/livekit-plugins-duplexjev-detectors) |
+
+[FireRed VAD](livekit-plugins/livekit-plugins-firered-vad) 提供本地流式语音活动检测，支持起声和停声事件，安装包内含模型权重。

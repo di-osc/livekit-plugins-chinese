@@ -1,0 +1,138 @@
+import asyncio
+from hashlib import sha256
+from pathlib import Path
+from threading import get_ident
+
+import numpy as np
+import pytest
+from livekit import rtc
+from livekit.agents import vad
+from livekit.plugins import firered_vad
+
+
+class _Model:
+    def new_session(self):
+        return _Session()
+
+
+class _Session:
+    def __init__(self):
+        self._thread = get_ident()
+        self._index = 0
+
+    def push_with_scores(self, samples, sample_rate):
+        assert get_ident() == self._thread
+        assert sample_rate == 16000
+        first = self._index
+        scores = [
+            0.95 if max(samples[start : start + 160]) > 0.1 else 0.01
+            for start in range(0, len(samples) - 159, 160)
+        ]
+        self._index += len(scores)
+        return first, scores, []
+
+    def finish_with_scores(self):
+        assert get_ident() == self._thread
+        index = self._index
+        self._index = 0
+        return index, [], []
+
+
+def _frame(samples, amplitude=0, sample_rate=16000, channels=1):
+    pcm = np.full(samples * channels, amplitude, dtype=np.int16)
+    return rtc.AudioFrame(pcm.tobytes(), sample_rate, channels, samples)
+
+
+async def _event(stream, kind):
+    async def find():
+        async for event in stream:
+            if event.type == kind:
+                return event
+        pytest.fail(f"stream closed before {kind}")
+
+    return await asyncio.wait_for(find(), 5)
+
+
+@pytest.fixture
+def detector(monkeypatch):
+    from livekit.plugins.firered_vad import vad as implementation
+
+    monkeypatch.setattr(
+        implementation,
+        "FireRedVadModel",
+        type("TestModel", (), {"from_pretrained": staticmethod(lambda _: _Model())}),
+    )
+    return firered_vad.VAD.load(
+        min_speech_duration=0.03,
+        min_silence_duration=0.04,
+        prefix_padding_duration=0.02,
+    )
+
+
+@pytest.mark.asyncio
+async def test_start_precedes_silence_and_flush_resets_state(detector):
+    stream = detector.stream()
+    try:
+        stream.push_frame(_frame(320))
+        stream.push_frame(_frame(640, 8000))
+        start = await _event(stream, vad.VADEventType.START_OF_SPEECH)
+        assert start.samples_index == 800
+        assert start.speech_duration == pytest.approx(0.03)
+        assert start.frames[0].samples_per_channel == 800
+
+        stream.flush()
+        end = await _event(stream, vad.VADEventType.END_OF_SPEECH)
+        assert end.samples_index == 960
+
+        stream.push_frame(_frame(640, 8000))
+        resumed = await _event(stream, vad.VADEventType.START_OF_SPEECH)
+        assert resumed.samples_index == 1440
+        assert resumed.frames[0].samples_per_channel == 480
+
+        stream.push_frame(_frame(640))
+        end = await _event(stream, vad.VADEventType.END_OF_SPEECH)
+        assert end.raw_accumulated_silence == pytest.approx(0.04)
+        assert not end.speaking
+    finally:
+        await stream.aclose()
+
+
+@pytest.mark.asyncio
+async def test_streams_do_not_share_speech_state(detector):
+    first, second = detector.stream(), detector.stream()
+    try:
+        first.push_frame(_frame(640, 8000))
+        second.push_frame(_frame(640))
+        await _event(first, vad.VADEventType.START_OF_SPEECH)
+        second.end_input()
+        events = [e async for e in second]
+        assert len(events) == 4
+        assert all(e.type == vad.VADEventType.INFERENCE_DONE for e in events)
+    finally:
+        await asyncio.gather(first.aclose(), second.aclose())
+
+
+@pytest.mark.asyncio
+async def test_packaged_model_processes_stereo_silence():
+    resources = Path(firered_vad.__file__).with_name("resources")
+    assert sha256((resources / "model.pth.tar").read_bytes()).hexdigest() == (
+        "ec88a8ae8ac5f004cdbd20c1eac4a9e9d12067c3d51ac5b141afa1f921fb59c9"
+    )
+    assert sha256((resources / "cmvn.ark").read_bytes()).hexdigest() == (
+        "c87f6f13edf0f0ec7535ddfc9cc3387d9268cb234b70182d566c5e2edf3ca473"
+    )
+    stream = firered_vad.VAD.load().stream()
+    try:
+        for _ in range(10):
+            stream.push_frame(_frame(960, sample_rate=48000, channels=2))
+        stream.end_input()
+        events = [e async for e in stream]
+        assert events
+        assert all(e.type == vad.VADEventType.INFERENCE_DONE for e in events)
+        assert all(0 <= e.probability < 0.5 for e in events)
+        assert [e.samples_index for e in events] == list(
+            range(160, 160 * (len(events) + 1), 160)
+        )
+        assert all(e.frames[0].sample_rate == 16000 for e in events)
+    finally:
+        await stream.aclose()

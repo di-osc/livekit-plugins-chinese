@@ -23,7 +23,8 @@
                     { "text": "火山引擎", "url": "/plugins/volcengine" },
                     { "text": "Dify", "url": "/plugins/dify" },
                     { "text": "FlashTTS", "url": "/plugins/flashtts" },
-                    { "text": "DuplexJev", "url": "/plugins/duplexjev-detectors" }
+                    { "text": "DuplexJev", "url": "/plugins/duplexjev-detectors" },
+                    { "text": "FireRed VAD", "url": "/plugins/firered-vad" }
                 ]
             }
         ]

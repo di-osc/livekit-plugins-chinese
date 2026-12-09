@@ -1,0 +1,24 @@
+[project]
+name = "livekit-plugins-firered-vad"
+dynamic = ["version"]
+description = "Local FireRed Stream-VAD for LiveKit Agents"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "livekit-agents>=1.9.1,<1.10",
+    "numpy>=1.26",
+    "vad-burn>=0.2.1,<0.3",
+]
+
+[build-system]
+requires = ["hatchling==1.29.0"]
+build-backend = "hatchling.build"
+
+[tool.hatch.version]
+path = "livekit/plugins/firered_vad/version.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["livekit"]
+
+[tool.hatch.build.targets.sdist]
+include = ["/livekit", "/README.md"]

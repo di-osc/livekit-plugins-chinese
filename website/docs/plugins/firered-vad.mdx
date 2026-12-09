@@ -1,0 +1,26 @@
+---
+title: FireRed VAD
+teaser: 用内置的 FireRed Stream-VAD 权重在本机检测起声和停声
+section: plugins
+---
+
+安装 `livekit-plugins-firered-vad` 后，在 `AgentSession` 中传入 `firered_vad.VAD.load()`。插件通过 `vad-burn` 在本地运行，wheel 和源码包包含模型权重及 CMVN。
+
+```bash
+uv add livekit-plugins-firered-vad
+```
+
+```python
+from livekit.agents import AgentSession
+from livekit.plugins import firered_vad
+
+session = AgentSession(
+    vad=firered_vad.VAD.load(),
+    turn_handling={"turn_detection": "vad"},
+    # 配置 STT、LLM 和 TTS。
+)
+```
+
+默认语音概率阈值为 `0.5`。连续人声达到 50 毫秒后发出起声事件，连续静音达到 550 毫秒后发出停声事件。可分别通过 `activation_threshold`、`min_speech_duration` 和 `min_silence_duration` 调整。检测事件默认最多保留 60 秒语音和 300 毫秒前缀。
+
+可以在 AgentServer 的预热阶段调用 `VAD.load()`，并把同一 VAD 对象传给多个会话。每条流维护各自的模型状态。通过 `model_dir` 可改用本地模型目录。

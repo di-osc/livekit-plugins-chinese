@@ -1,0 +1,7 @@
+FireRedVAD Stream-VAD weights and CMVN, distributed under Apache License 2.0.
+Source: https://modelscope.cn/models/xukaituo/FireRedVAD/tree/1093444e3958cc73b0954f0672ac499eee927888
+Upstream project: https://github.com/FireRedTeam/FireRedVAD
+
+SHA-256
+c87f6f13edf0f0ec7535ddfc9cc3387d9268cb234b70182d566c5e2edf3ca473  cmvn.ark
+ec88a8ae8ac5f004cdbd20c1eac4a9e9d12067c3d51ac5b141afa1f921fb59c9  model.pth.tar
