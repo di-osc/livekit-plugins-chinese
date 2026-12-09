@@ -4,12 +4,11 @@ on:
   push:
     tags:
       - "v*"
-      - "volcengine-v*"
-      - "duplexjev-detectors-v*"
+      - "*-v[0-9]*"
   workflow_dispatch:
     inputs:
       preview_tag:
-        description: "仅预览该标签的中文更新说明"
+        description: "仅预览中文更新说明，支持 v<版本> 或 <插件目录简称>-v<版本>"
         required: true
         type: string
 
@@ -21,6 +20,9 @@ jobs:
   notes:
     name: Generate Chinese release notes
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.notes.outputs.version }}
+      package_dirs: ${{ steps.notes.outputs.package_dirs }}
     permissions:
       contents: read
     steps:
@@ -30,9 +32,10 @@ jobs:
           persist-credentials: false
 
       - name: Summarize changes since the previous release
+        id: notes
         env:
           RELEASE_TAG: ${{ inputs.preview_tag || github.ref_name }}
-        run: python3 scripts/release_notes.py "$RELEASE_TAG" "$GITHUB_REPOSITORY" release-notes.md
+        run: python3 scripts/release_notes.py "$RELEASE_TAG" "$GITHUB_REPOSITORY" release-notes.md --github-output "$GITHUB_OUTPUT"
 
       - name: Upload release notes
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -44,6 +47,7 @@ jobs:
   build:
     name: Build distributions
     if: github.event_name == 'push'
+    needs: notes
     runs-on: ubuntu-latest
     outputs:
       prerelease: ${{ steps.distributions.outputs.prerelease }}
@@ -71,43 +75,24 @@ jobs:
       - name: Validate versions and build plugin packages
         id: distributions
         shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.notes.outputs.version }}
+          PACKAGE_DIRS: ${{ needs.notes.outputs.package_dirs }}
         run: |
           set -euo pipefail
 
-          case "${GITHUB_REF_NAME}" in
-            duplexjev-detectors-v*)
-              release_version="${GITHUB_REF_NAME#duplexjev-detectors-v}"
-              package_dirs=(livekit-plugins/livekit-plugins-duplexjev-detectors)
-              ;;
-            volcengine-v*)
-              release_version="${GITHUB_REF_NAME#volcengine-v}"
-              package_dirs=(livekit-plugins/livekit-plugins-volcengine)
-              ;;
-            v*)
-              release_version="${GITHUB_REF_NAME#v}"
-              package_dirs=(livekit-plugins/*)
-              ;;
-            *)
-              echo "::error::Unsupported release tag ${GITHUB_REF_NAME}."
-              exit 1
-              ;;
-          esac
-          if [[ -z "${release_version}" ]]; then
-            echo "::error::Release tag is missing a package version."
-            exit 1
-          fi
+          read -r -a package_dirs <<< "$PACKAGE_DIRS"
 
           prerelease=$(uv run --no-project --with 'packaging==25.0' python -c \
             'import sys; from packaging.version import Version; print(str(Version(sys.argv[1]).is_prerelease).lower())' \
-            "$release_version")
+            "$RELEASE_VERSION")
           echo "prerelease=$prerelease" >> "$GITHUB_OUTPUT"
 
           mkdir -p "${GITHUB_WORKSPACE}/dist"
           for package_dir in "${package_dirs[@]}"; do
-            [[ -f "${package_dir}/pyproject.toml" ]] || continue
             for version_file in "${package_dir}"/livekit/plugins/*/version.py; do
               package_version="$(sed -n 's/^__version__ = "\([^"]*\)"/\1/p' "${version_file}")"
-              if [[ "${package_version}" != "${release_version}" ]]; then
+              if [[ "${package_version}" != "${RELEASE_VERSION}" ]]; then
                 echo "::error file=${version_file}::Package version ${package_version:-<missing>} does not match tag ${GITHUB_REF_NAME}."
                 exit 1
               fi

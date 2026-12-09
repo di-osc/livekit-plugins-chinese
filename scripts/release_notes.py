@@ -11,6 +11,10 @@ from pathlib import Path
 from urllib.parse import quote
 
 
+PLUGIN_ROOT = "livekit-plugins/"
+PACKAGE_PREFIX = f"{PLUGIN_ROOT}livekit-plugins-"
+
+
 def git(*args: str) -> str:
     return subprocess.check_output(
         ["git", *args], text=True, stdin=subprocess.DEVNULL
@@ -18,17 +22,22 @@ def git(*args: str) -> str:
 
 
 def previous_release(tag: str, plugin: str) -> str | None:
-    parents = git("rev-list", "--parents", "-n1", tag).split()[1:]
-    if not parents:
-        return None
-    # Starting at the parent also excludes other tags on this release's commit.
     patterns = ["--match", "v[0-9]*"]
     if plugin:
         patterns.extend(["--match", f"{plugin}-v[0-9]*"])
-    previous = git(
-        "describe", "--tags", "--abbrev=0", "--always", *patterns, parents[0]
-    )
-    return previous if previous.startswith(("v", f"{plugin}-v")) else None
+    manifest = f"{PACKAGE_PREFIX}{plugin}/pyproject.toml"
+    ref = f"refs/tags/{tag}"
+    while parents := git("rev-list", "--parents", "-n1", ref).split()[1:]:
+        # Starting at the parent excludes other tags on this release's commit.
+        previous = git(
+            "describe", "--tags", "--abbrev=0", "--always", *patterns, parents[0]
+        )
+        if not previous.startswith(("v", f"{plugin}-v")):
+            return None
+        ref = f"refs/tags/{previous}"
+        if not plugin or git("ls-tree", "--name-only", ref, "--", manifest):
+            return previous
+    return None
 
 
 def public_definitions(source: str) -> dict[str, str] | None:
@@ -83,35 +92,41 @@ def python_changes(base: str, tag: str, changes: str) -> list[str]:
     return bullets
 
 
-def render(tag: str, repository: str) -> str:
+def release_scope(tag: str) -> tuple[str, str, list[str]]:
     match = re.fullmatch(r"(?:([a-z][a-z0-9-]*)-)?v([0-9][A-Za-z0-9.+!-]*)", tag)
     if not match:
         raise ValueError(f"Invalid release tag: {tag}")
     plugin, version = match.groups(default="")
-    git("rev-parse", "--verify", f"refs/tags/{tag}^{{commit}}")
-    previous = previous_release(tag, plugin)
-    base = previous or git("hash-object", "-t", "tree", "--stdin")
-    revision = f"{previous}..{tag}" if previous else tag
+    manifests = git(
+        "ls-tree", "-r", "--name-only", f"refs/tags/{tag}^{{commit}}", "--", PLUGIN_ROOT
+    )
+    packages = [
+        path.removesuffix("/pyproject.toml")
+        for path in manifests.splitlines()
+        if re.fullmatch(rf"{PACKAGE_PREFIX}[a-z][a-z0-9-]*/pyproject\.toml", path)
+    ]
     if plugin:
-        slug = plugin.replace("-", "_")
-        paths = [
-            f"livekit-plugins/livekit-plugins-{plugin}",
-            f"examples/{slug}*",
-            f"tests/test_{slug}*",
-            f"website/docs/plugins/{plugin}.mdx",
-        ]
-    else:
-        paths = [
-            "livekit-plugins",
-            "examples",
-            "website/docs",
-            "tests",
-            "pyproject.toml",
-        ]
+        packages = [path for path in packages if path == f"{PACKAGE_PREFIX}{plugin}"]
+    if not packages:
+        raise ValueError(f"No plugin package found for release tag: {tag}")
+    return plugin, version, packages
 
+
+def plugin_paths(package: str) -> list[str]:
+    plugin = package.removeprefix(PACKAGE_PREFIX)
+    slug = plugin.replace("-", "_")
+    return [
+        package,
+        f"examples/{slug}*",
+        f"tests/test_{slug}*",
+        f"website/docs/plugins/{plugin}.mdx",
+    ]
+
+
+def change_bullets(base: str, tag: str, revision: str, paths: list[str]) -> list[str]:
     changes = git("diff", "--no-renames", "--name-status", base, tag, "--", *paths)
     commits = git("log", "-40", "--no-merges", "--format=%s", revision, "--", *paths)
-    docs = [p for p in paths if p.startswith("website/docs")]
+    docs = [p for p in paths if p.startswith(("website/docs", ":(exclude)"))]
     doc_diff = git("diff", "-U0", base, tag, "--", *docs)
     subjects = [s for s in commits.splitlines() if re.search(r"[\u4e00-\u9fff]", s)]
     paragraphs = []
@@ -143,10 +158,37 @@ def render(tag: str, repository: str) -> str:
             examples = "、".join(f"`{name}`" for name in names[:6])
             suffix = f" 等 {len(names)} 个文件" if len(names) > 6 else ""
             bullets.append(f"- {verb} {examples}{suffix}。")
+    return bullets
+
+
+def render(
+    tag: str, repository: str, scope: tuple[str, str, list[str]] | None = None
+) -> str:
+    plugin, version, packages = scope if scope is not None else release_scope(tag)
+    previous = previous_release(tag, plugin)
+    base = previous or git("hash-object", "-t", "tree", "--stdin")
+    revision = f"{previous}..{tag}" if previous else tag
     title = f"`{plugin}` 插件" if plugin else "LiveKit 中文插件"
-    if not bullets:
-        bullets = ["- 本次发布范围内的文件与比较基线一致。"]
-    body = [f"## {title} {version} 更新说明", "", *bullets]
+    body = [f"## {title} {version} 更新说明"]
+    for package in packages:
+        if not plugin:
+            body.extend(["", f"### {package.removeprefix(PACKAGE_PREFIX)}"])
+        bullets = change_bullets(base, tag, revision, plugin_paths(package))
+        body.extend(["", *(bullets or ["- 自上一版以来无文件变更。"])])
+    if not plugin:
+        shared_paths = [
+            PLUGIN_ROOT,
+            "examples",
+            "website/docs",
+            "tests",
+            "pyproject.toml",
+            "uv.lock",
+        ]
+        for package in packages:
+            shared_paths.extend(f":(exclude){p}" for p in plugin_paths(package))
+        shared = change_bullets(base, tag, revision, shared_paths)
+        if shared:
+            body.extend(["", "### 其他仓库变更", "", *shared])
     url = f"https://github.com/{repository}"
     if previous:
         body.extend(
@@ -165,8 +207,12 @@ if __name__ == "__main__":
     parser.add_argument("tag")
     parser.add_argument("repository", help="GitHub owner/repo")
     parser.add_argument("output", type=Path)
+    parser.add_argument("--github-output", type=Path)
     args = parser.parse_args()
-    args.output.write_text(
-        render(args.tag, args.repository),
-        encoding="utf-8",
-    )
+    scope = release_scope(args.tag)
+    args.output.write_text(render(args.tag, args.repository, scope), encoding="utf-8")
+    if args.github_output is not None:
+        _, version, packages = scope
+        with args.github_output.open("a", encoding="utf-8") as output:
+            print(f"version={version}", file=output)
+            print(f"package_dirs={' '.join(packages)}", file=output)
