@@ -1,8 +1,5 @@
-import io
-import json
 import subprocess
 from pathlib import Path
-from urllib.error import HTTPError
 
 import pytest
 
@@ -48,7 +45,7 @@ def history(tmp_path, monkeypatch):
     release(
         "v1.2",
         "livekit-plugins/livekit-plugins-volcengine/a.py",
-        "a = 1",
+        "class Detector:\n    def predict(self):\n        return True\n",
         "Update adapter",
     )
     return release_notes
@@ -70,30 +67,11 @@ def test_notes_follow_tag_scope(history, tag, base, included, excluded):
         assert f"/compare/{base}...{tag}" in notes
 
 
-@pytest.mark.parametrize(
-    "outcome", ["summary", "unavailable", "empty", "english", "truncated"]
-)
-def test_model_summary_and_offline_fallback(history, monkeypatch, outcome):
-    def infer(request, *, timeout):
-        payload = json.loads(request.data)
-        evidence = payload["messages"][-1]["content"]
-        assert "Handle late speech" in evidence
-        assert "在停声时补判末尾人声" in evidence
-        assert "volcengine" not in evidence
-        if outcome == "unavailable":
-            raise HTTPError(request.full_url, 403, "disabled", {}, None)
-        choice = {
-            "finish_reason": "length" if outcome == "truncated" else "stop",
-            "message": {
-                "content": {"empty": "", "english": "- Added detection"}.get(
-                    outcome, "- 支持停声补判。"
-                )
-            },
-        }
-        return io.BytesIO(json.dumps({"choices": [choice]}).encode())
+def test_english_only_commit_reports_python_api_in_chinese(history):
+    notes = history.render("v1.2", "org/project")
+    assert "`a` 模块新增 `Detector`、`Detector.predict`" in notes
 
-    monkeypatch.setattr(history, "urlopen", infer)
-    notes = history.render("duplexjev-detectors-v1.1", "org/project", "test-token")
-    expected = "支持停声补判。" if outcome == "summary" else "在停声时补判末尾人声。"
-    assert expected in notes
-    assert "test-token" not in notes
+
+def test_preview_accepts_only_release_tags(history):
+    with pytest.raises(ValueError, match="Invalid release tag"):
+        history.render("HEAD~1", "org/project")
