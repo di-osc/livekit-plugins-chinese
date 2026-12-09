@@ -16,6 +16,7 @@ livekit-plugins-flashtts = { workspace = true}
 livekit-plugins-aliyun = { workspace = true}
 livekit-plugins-duplexjev-detectors = { workspace = true}
 livekit-plugins-firered-vad = { workspace = true }
+livekit-plugins-fsmn-vad = { workspace = true }
 vad-burn = { index = "pypi" }
 
 [tool.uv.workspace]

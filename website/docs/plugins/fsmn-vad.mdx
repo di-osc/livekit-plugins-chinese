@@ -1,0 +1,42 @@
+---
+title: FSMN VAD
+teaser: 用内置的 FunASR FSMN VAD 权重在本机检测起声和停声
+section: plugins
+---
+
+安装 `livekit-plugins-fsmn-vad` 后，在 `AgentSession` 中传入 `fsmn_vad.VAD.load()`。插件通过 `vad-burn` 在本地运行，wheel 和源码包包含模型权重及 CMVN。
+
+```bash
+uv add livekit-plugins-fsmn-vad
+```
+
+```python
+from livekit.agents import AgentSession
+from livekit.plugins import fsmn_vad
+
+session = AgentSession(
+    vad=fsmn_vad.VAD.load(),
+    turn_handling={"turn_detection": "vad"},
+    # 配置 STT、LLM 和 TTS。
+)
+```
+
+插件将低于约 −70 dBFS 的 PCM 帧视为静音。
+
+默认语音概率阈值为 `0.6`。连续人声达到 50 毫秒后发出起声事件，连续静音达到 550 毫秒后发出停声事件。可分别通过 `activation_threshold`、`min_speech_duration` 和 `min_silence_duration` 调整。检测事件默认最多保留 60 秒语音和 300 毫秒前缀。
+
+可以在 AgentServer 的预热阶段调用 `VAD.load()`，并把同一 VAD 对象传给多个会话。每条流维护各自的模型状态。通过 `model_dir` 可改用包含 `model.pt` 和 `am.mvn` 的本地目录。
+
+## 运行完整示例 {id="example"}
+
+在仓库根目录复制 `.env.example` 为 `.env`，填写 `DASHSCOPE_API_KEY`。示例使用阿里云 Paraformer 做语音识别、Qwen 生成回答、CosyVoice 播报，FSMN 在本地负责起声和停声检测。
+
+```bash
+uv run --all-packages python examples/fsmn_vad.py console
+```
+
+在语音助手播报时开口，示例配置的最短打断语音时长为 300 毫秒。日志会记录起声和停声。停声后，LiveKit 结合语音识别结果处理当前回合并生成回复。
+
+要接入 LiveKit 房间，在 `.env` 补齐 `LIVEKIT_URL`、`LIVEKIT_API_KEY` 和 `LIVEKIT_API_SECRET`，再用 `dev` 替换命令末尾的 `console`。示例使用 LiveKit 的自动派发。
+
+[查看完整示例源码](https://github.com/di-osc/livekit-plugins-chinese/blob/main/examples/fsmn_vad.py)

@@ -17,6 +17,7 @@ members = [
     "livekit-plugins-duplexjev-detectors",
     "livekit-plugins-firered-vad",
     "livekit-plugins-flashtts",
+    "livekit-plugins-fsmn-vad",
     "livekit-plugins-volcengine",
 ]
 constraints = [{ name = "livekit-agents", specifier = "==1.9.1", index = "https://pypi.org/simple" }]
@@ -1596,6 +1597,23 @@ requires-dist = [
     { name = "livekit-agents", specifier = ">=1.9.1,<1.10", index = "https://pypi.org/simple" },
     { name = "osc-data", specifier = ">=0.2.2" },
     { name = "pydantic" },
+]
+
+[[package]]
+name = "livekit-plugins-fsmn-vad"
+source = { editable = "livekit-plugins/livekit-plugins-fsmn-vad" }
+dependencies = [
+    { name = "livekit-agents" },
+    { name = "numpy", version = "2.2.6", source = { registry = "https://mirrors.aliyun.com/pypi/simple/" }, marker = "python_full_version < '3.11'" },
+    { name = "numpy", version = "2.3.4", source = { registry = "https://mirrors.aliyun.com/pypi/simple/" }, marker = "python_full_version >= '3.11'" },
+    { name = "vad-burn" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "livekit-agents", specifier = ">=1.9.1,<1.10", index = "https://pypi.org/simple" },
+    { name = "numpy", specifier = ">=1.26" },
+    { name = "vad-burn", specifier = ">=0.2.2,<0.3", index = "https://pypi.org/simple" },
 ]
 
 [[package]]
@@ -3339,16 +3357,16 @@ wheels = [
 
 [[package]]
 name = "vad-burn"
-version = "0.2.1"
+version = "0.2.2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "asr-data" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/23/05/9d2133d6c4b41553ba36dd00545519cec8fb4696116be83a5611f57da731/vad_burn-0.2.1.tar.gz", hash = "sha256:3650a5f2c697b957e743aa753b090697df83fa5a928174d4b7fdc35847935280", size = 1844896, upload-time = "2026-12-09T09:38:41.723Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/da/14/877e736899fe450040ab1a2d02d4a7a5a25e72472293c03be5f7942342ba/vad_burn-0.2.2.tar.gz", hash = "sha256:bed5009284b063273f11df96ece73e935be2cddb8272e8c4f1433e7f060f44ea", size = 1846254, upload-time = "2026-12-09T10:26:09.426Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/69/0c/f6c0b4e6a4d090a10ac535dfa384fa6fe1294ecc6a256474bb2d7d1f724d/vad_burn-0.2.1-cp39-abi3-macosx_11_0_arm64.whl", hash = "sha256:4ae673b0591c4545152f83db09a5ea8d6ecb1498c347607b025cb7f92d709081", size = 4514040, upload-time = "2026-12-09T09:38:35.951Z" },
-    { url = "https://files.pythonhosted.org/packages/1c/25/0353df0ba2e9269bdaafbf56086f35e5daf0c522417f5600633ac5882f9b/vad_burn-0.2.1-cp39-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:546e598142da82b9496d90e6ebe44a87c9b6aeb935fb4cdd4ffca9d392a249b4", size = 5110987, upload-time = "2026-12-09T09:38:37.546Z" },
-    { url = "https://files.pythonhosted.org/packages/7e/56/86b905e9d13d7f491a01fe423f9e4c851555e0ebf0698d056938bf2b2db5/vad_burn-0.2.1-cp39-abi3-win_amd64.whl", hash = "sha256:7644c7492257c45f15c13222c3fae084c8de16eaa70f0ce2c1d0c9d7ade1b534", size = 4997786, upload-time = "2026-12-09T09:38:39.266Z" },
+    { url = "https://files.pythonhosted.org/packages/0b/80/4118fdb015c90e68f2c6c263b8c03a33e32fd3e682d7c8753291998a142c/vad_burn-0.2.2-cp39-abi3-macosx_11_0_arm64.whl", hash = "sha256:56fc68e52f8516b7a288a59fa95bba2ae4765ff80181c23b4f49f8b1e6b16081", size = 4520400, upload-time = "2026-12-09T10:26:04.961Z" },
+    { url = "https://files.pythonhosted.org/packages/3a/eb/b66e5d8439abc13023d5a5ea9280873ebf3e51c21eb5ae77216b3b3baae1/vad_burn-0.2.2-cp39-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:cef42f676d60f498a8f5f5135950c9f743c39116091a7fd7476bb653975e17ec", size = 5116867, upload-time = "2026-12-09T10:26:06.426Z" },
+    { url = "https://files.pythonhosted.org/packages/73/98/0d3122c4eb2d537cf87fec11091a81db1258520915a840a15e3232df7478/vad_burn-0.2.2-cp39-abi3-win_amd64.whl", hash = "sha256:d7eff30cd692920806ba392d771619b6bce150e8f15dc2433b8d8c052c28e909", size = 4998318, upload-time = "2026-12-09T10:26:07.905Z" },
 ]
 
 [[package]]

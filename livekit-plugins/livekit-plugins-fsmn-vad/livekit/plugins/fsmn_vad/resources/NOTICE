@@ -1,0 +1,7 @@
+FunASR FSMN VAD weights and CMVN, distributed under Apache License 2.0 as declared in the model card.
+Source: https://modelscope.cn/models/iic/speech_fsmn_vad_zh-cn-16k-common-pytorch/tree/f9a8b827
+Upstream project: https://github.com/modelscope/FunASR
+
+SHA-256
+b3be75be477f0780277f3bae0fe489f48718f585f3a6e45d7dd1fbb1a4255fc5  model.pt
+6820fef9687708c4fc3fab2530179c8fcea6262daa25514380056cd8f6eb1754  am.mvn

@@ -12,6 +12,7 @@ const capabilities = [
     ['llm', '大模型'],
     ['halfDuplex', '实时半双工语音'],
     ['fullDuplex', '实时全双工语音'],
+    ['vad', '语音活动检测'],
     ['turnDetection', '回合检测'],
     ['interruptionDetection', '打断检测'],
 ] as const
@@ -48,6 +49,18 @@ const plugins: { name: string; href: string; accent: string; supports: Capabilit
         href: '/plugins/duplexjev-detectors',
         accent: 'green',
         supports: ['turnDetection', 'interruptionDetection'],
+    },
+    {
+        name: 'FireRed VAD',
+        href: '/plugins/firered-vad',
+        accent: 'orange',
+        supports: ['vad'],
+    },
+    {
+        name: 'FSMN VAD',
+        href: '/plugins/fsmn-vad',
+        accent: 'cyan',
+        supports: ['vad'],
     },
 ]
 

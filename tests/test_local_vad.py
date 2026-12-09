@@ -7,12 +7,28 @@ import numpy as np
 import pytest
 from livekit import rtc
 from livekit.agents import vad
-from livekit.plugins import firered_vad
+from livekit.plugins import firered_vad, fsmn_vad
 
 
 class _Model:
     def new_session(self):
         return _Session()
+
+    def new_score_stream(self):
+        return _ScoreStream()
+
+
+class _ScoreStream:
+    def __init__(self):
+        self._session = _Session()
+
+    def push(self, samples, sample_rate):
+        index, scores, _ = self._session.push_with_scores(samples, sample_rate)
+        return index, scores
+
+    def finish(self):
+        index, scores, _ = self._session.finish_with_scores()
+        return index, scores
 
 
 class _Session:
@@ -53,16 +69,15 @@ async def _event(stream, kind):
     return await asyncio.wait_for(find(), 5)
 
 
-@pytest.fixture
-def detector(monkeypatch):
-    from livekit.plugins.firered_vad import vad as implementation
-
+@pytest.fixture(params=[(firered_vad, "FireRedVadModel"), (fsmn_vad, "FsmnVadModel")])
+def detector(monkeypatch, request):
+    plugin, model_name = request.param
     monkeypatch.setattr(
-        implementation,
-        "FireRedVadModel",
+        plugin.vad,
+        model_name,
         type("TestModel", (), {"from_pretrained": staticmethod(lambda _: _Model())}),
     )
-    return firered_vad.VAD.load(
+    return plugin.VAD.load(
         min_speech_duration=0.03,
         min_silence_duration=0.04,
         prefix_padding_duration=0.02,
@@ -113,15 +128,30 @@ async def test_streams_do_not_share_speech_state(detector):
 
 
 @pytest.mark.asyncio
-async def test_packaged_model_processes_stereo_silence():
-    resources = Path(firered_vad.__file__).with_name("resources")
-    assert sha256((resources / "model.pth.tar").read_bytes()).hexdigest() == (
-        "ec88a8ae8ac5f004cdbd20c1eac4a9e9d12067c3d51ac5b141afa1f921fb59c9"
-    )
-    assert sha256((resources / "cmvn.ark").read_bytes()).hexdigest() == (
-        "c87f6f13edf0f0ec7535ddfc9cc3387d9268cb234b70182d566c5e2edf3ca473"
-    )
-    stream = firered_vad.VAD.load().stream()
+@pytest.mark.parametrize(
+    "plugin,resources_sha256",
+    [
+        (
+            firered_vad,
+            {
+                "model.pth.tar": "ec88a8ae8ac5f004cdbd20c1eac4a9e9d12067c3d51ac5b141afa1f921fb59c9",
+                "cmvn.ark": "c87f6f13edf0f0ec7535ddfc9cc3387d9268cb234b70182d566c5e2edf3ca473",
+            },
+        ),
+        (
+            fsmn_vad,
+            {
+                "model.pt": "b3be75be477f0780277f3bae0fe489f48718f585f3a6e45d7dd1fbb1a4255fc5",
+                "am.mvn": "6820fef9687708c4fc3fab2530179c8fcea6262daa25514380056cd8f6eb1754",
+            },
+        ),
+    ],
+)
+async def test_packaged_model_processes_stereo_silence(plugin, resources_sha256):
+    resources = Path(plugin.__file__).with_name("resources")
+    for filename, digest in resources_sha256.items():
+        assert sha256((resources / filename).read_bytes()).hexdigest() == digest
+    stream = plugin.VAD.load().stream()
     try:
         for _ in range(10):
             stream.push_frame(_frame(960, sample_rate=48000, channels=2))
