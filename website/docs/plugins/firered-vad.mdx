@@ -24,3 +24,17 @@ session = AgentSession(
 默认语音概率阈值为 `0.5`。连续人声达到 50 毫秒后发出起声事件，连续静音达到 550 毫秒后发出停声事件。可分别通过 `activation_threshold`、`min_speech_duration` 和 `min_silence_duration` 调整。检测事件默认最多保留 60 秒语音和 300 毫秒前缀。
 
 可以在 AgentServer 的预热阶段调用 `VAD.load()`，并把同一 VAD 对象传给多个会话。每条流维护各自的模型状态。通过 `model_dir` 可改用本地模型目录。
+
+## 运行完整示例 {id="example"}
+
+在仓库根目录复制 `.env.example` 为 `.env`，填写 `DASHSCOPE_API_KEY`。示例使用阿里云 Paraformer 做语音识别、Qwen 生成回答、CosyVoice 播报，FireRed 在本地负责起声和停声检测。
+
+```bash
+uv run --all-packages python examples/firered_vad.py console
+```
+
+在语音助手播报时，用正常音量说话约 300 毫秒即可触发 VAD 打断。日志会记录起声和停声。停声后，LiveKit 结合语音识别结果处理当前回合并生成回复。
+
+要接入 LiveKit 房间，在 `.env` 补齐 `LIVEKIT_URL`、`LIVEKIT_API_KEY` 和 `LIVEKIT_API_SECRET`，再用 `dev` 替换命令末尾的 `console`。示例使用 LiveKit 的自动派发。
+
+[查看完整示例源码](https://github.com/di-osc/livekit-plugins-chinese/blob/main/examples/firered_vad.py)

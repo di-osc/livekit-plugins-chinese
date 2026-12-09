@@ -22,3 +22,7 @@ session = AgentSession(
 默认语音概率阈值为 `0.5`，连续人声至少 `0.05` 秒时发出起声事件，连续静音至少 `0.55` 秒时发出停声事件。检测事件最多保留 `60` 秒语音和 `0.3` 秒前缀。这些参数可在 `VAD.load()` 中配置。
 
 随包权重采用 Apache 2.0 许可证，来源和校验和见 `livekit/plugins/firered_vad/resources/NOTICE`。
+
+## 完整示例
+
+在仓库根目录的 `.env` 中设置 `DASHSCOPE_API_KEY`，然后运行 `uv run --all-packages python examples/firered_vad.py console`。示例结合阿里云 STT、LLM 和 TTS，实现语音问答、停声提交和播报打断。[示例源码](https://github.com/di-osc/livekit-plugins-chinese/blob/main/examples/firered_vad.py)
