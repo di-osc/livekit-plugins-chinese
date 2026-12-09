@@ -5,6 +5,7 @@ on:
     tags:
       - "v*"
       - "volcengine-v*"
+      - "duplexjev-detectors-v*"
 
 concurrency:
   group: release-${{ github.ref }}
@@ -44,6 +45,10 @@ jobs:
           set -euo pipefail
 
           case "${GITHUB_REF_NAME}" in
+            duplexjev-detectors-v*)
+              release_version="${GITHUB_REF_NAME#duplexjev-detectors-v}"
+              package_dirs=(livekit-plugins/livekit-plugins-duplexjev-detectors)
+              ;;
             volcengine-v*)
               release_version="${GITHUB_REF_NAME#volcengine-v}"
               package_dirs=(livekit-plugins/livekit-plugins-volcengine)
@@ -53,7 +58,7 @@ jobs:
               package_dirs=(livekit-plugins/*)
               ;;
             *)
-              echo "::error::Expected a v<version> or volcengine-v<version> release tag."
+              echo "::error::Unsupported release tag ${GITHUB_REF_NAME}."
               exit 1
               ;;
           esac

@@ -22,12 +22,19 @@ from .interruption import (
     interruption_options,
 )
 from .log import logger
-from .turn_detector import TurnDetector, TurnDetectorStream
+from .turn_detector import (
+    TurnDecision,
+    TurnDetector,
+    TurnDetectorStream,
+    get_current_turn_id,
+)
 from .version import __version__
 
 __all__ = [
     "TurnDetector",
     "TurnDetectorStream",
+    "TurnDecision",
+    "get_current_turn_id",
     "InterruptionDetector",
     "InterruptionStream",
     "interruption_options",

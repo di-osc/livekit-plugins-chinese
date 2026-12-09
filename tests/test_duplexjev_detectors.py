@@ -4,8 +4,9 @@ import io
 import logging
 import time
 import wave
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 from weakref import WeakKeyDictionary
 
 import numpy as np
@@ -23,6 +24,7 @@ from livekit.agents.voice.turn import (
 )
 from livekit.agents.inference.interruption import (
     _AgentSpeechStartedSentinel,
+    _OverlapSpeechEndedSentinel,
     _OverlapSpeechStartedSentinel,
 )
 from livekit.plugins import duplexjev_detectors
@@ -148,6 +150,7 @@ def restore_resolver(monkeypatch):
                 "_push_audio",
                 "_on_vad_event",
                 "_on_end_of_agent_speech",
+                "_on_start_of_agent_speech",
             ),
         ),
     ):
@@ -201,8 +204,12 @@ def test_turn_audio_window_on_user_speech_resumption(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "prompt", [{}, {"lang": "zh", "question_text": "用户说完了吗？"}]
+)
 async def test_predict_sends_audio_and_assistant_text(
     caplog: pytest.LogCaptureFixture,
+    prompt: dict[str, str],
 ) -> None:
     from livekit.plugins import duplexjev_detectors
 
@@ -228,13 +235,14 @@ async def test_predict_sends_audio_and_assistant_text(
     runner, url = await _serve(decide)
     client = ClientSession()
     try:
-        caplog.set_level(logging.INFO, logger="livekit.plugins.duplexjev_detectors")
+        caplog.set_level(logging.DEBUG, logger="livekit.plugins.duplexjev_detectors")
         answers: list[dict] = []
         detector = duplexjev_detectors.TurnDetector(
             api_url=url,
             http_session=client,
             on_answers=answers.append,
             trim_silence=False,
+            **prompt,
         )
         stream = detector.stream()
         stream.push_audio(_pcm(0.5))
@@ -249,15 +257,34 @@ async def test_predict_sends_audio_and_assistant_text(
         assert event.inference_duration == pytest.approx(0.042)
         assert detector.model == "DuplexJev-Fake"
         assert detector.last_turn_class == "finished"
-        turn_logs = [
+        [summary] = [
             record for record in caplog.records if record.message == "duplexjev turn"
         ]
-        assert turn_logs[-1].question == TURN_QUESTION["en"]["text"]
-        assert turn_logs[-1].answer == TURN_QUESTION["en"]["options"][0]
-        assert turn_logs[-1].turn_class == "finished"
-        assert turn_logs[-1].probability == pytest.approx(0.9)
-        assert turn_logs[-1].outcome == "predicted"
-        assert turn_logs[-1].probabilities == {
+        assert summary.levelno == logging.INFO
+        assert (summary.turn_class, summary.confidence, summary.server_ms) == (
+            "finished",
+            0.8,
+            42,
+        )
+        assert not hasattr(summary, "question")
+        assert not hasattr(summary, "probabilities")
+        assert not hasattr(summary, "user_said")
+        [details] = [
+            record
+            for record in caplog.records
+            if record.message == "duplexjev turn details"
+        ]
+        assert details.levelno == logging.DEBUG
+        expected_question = {**TURN_QUESTION["en"]}
+        if prompt:
+            expected_question.update(text=prompt["question_text"], lang=prompt["lang"])
+        assert details.question == expected_question["text"]
+        assert details.question_lang == expected_question["lang"]
+        assert details.answer == TURN_QUESTION["en"]["options"][0]
+        assert details.turn_class == "finished"
+        assert details.probability == pytest.approx(0.9)
+        assert details.outcome == "predicted"
+        assert details.probabilities == {
             "finished": 0.8,
             "not_finished": 0.0,
             "backchannel": 0.1,
@@ -273,8 +300,8 @@ async def test_predict_sends_audio_and_assistant_text(
             }
         }
         assert seen[-1]["assistant_said"] == "上一句"
-        assert seen[-1]["lang"] == "en"
-        assert seen[-1]["questions"] == [TURN_QUESTION["en"]]
+        assert seen[-1]["lang"] == expected_question["lang"]
+        assert seen[-1]["questions"] == [expected_question]
         assert event.backchannel_probability is None
         assert await stream.backchannel_threshold(None) is None
         rate, channels, pcm = _read_wav(base64.b64decode(seen[-1]["audio_b64"]))
@@ -302,11 +329,7 @@ async def test_empty_predict_uses_fallback_without_request(
     [result] = [
         record for record in caplog.records if record.message == "duplexjev turn"
     ]
-    assert (result.outcome, result.reason, result.probability) == (
-        "fallback",
-        "empty_audio",
-        0.25,
-    )
+    assert (result.outcome, result.reason) == ("fallback", "empty_audio")
     await stream.aclose()
 
 
@@ -343,14 +366,17 @@ async def test_missing_gateway_probabilities_use_fallback(caplog) -> None:
         event = await asyncio.wait_for(anext(interruption_stream), 1)
         assert isinstance(event, interruption._VADFallback)
         assert not event.is_interruption
-        assert [
-            (record.message, record.outcome, record.reason)
+        [turn_log, interruption_log] = [
+            record
             for record in caplog.records
-            if record.message in ("duplexjev turn", "duplexjev interruption")
-        ] == [
-            ("duplexjev turn", "fallback", "invalid_response"),
-            ("duplexjev interruption", "fallback", "invalid_response"),
+            if record.message in ("duplexjev turn", "duplexjev interruption decision")
         ]
+        assert (turn_log.outcome, turn_log.reason) == ("fallback", "invalid_response")
+        assert (interruption_log.decision, interruption_log.reason) == (
+            "vad_fallback",
+            "invalid_response",
+        )
+        assert turn_log.levelno == interruption_log.levelno == logging.WARNING
     finally:
         await turn_stream.aclose()
         await interruption_stream.aclose()
@@ -373,7 +399,7 @@ async def test_each_turn_request_gets_a_result_log(
             api_url=url, http_session=client, fallback_probability=0.25
         )
         stream = detector.stream()
-        caplog.set_level(logging.INFO, logger="livekit.plugins.duplexjev_detectors")
+        caplog.set_level(logging.DEBUG, logger="livekit.plugins.duplexjev_detectors")
         stream.push_audio(_pcm(0.4))
         cancelled = stream.predict()
         timed_out = stream.predict()
@@ -385,8 +411,15 @@ async def test_each_turn_request_gets_a_result_log(
         await stream.aclose()
 
         results = [
-            record for record in caplog.records if record.message == "duplexjev turn"
+            record
+            for record in caplog.records
+            if record.message == "duplexjev turn details"
         ]
+        assert [
+            record.outcome
+            for record in caplog.records
+            if record.message == "duplexjev turn"
+        ] == ["timeout", "fallback", "fallback"]
         assert [(r.request_id, r.outcome, r.reason) for r in results] == [
             (1, "cancelled", "superseded"),
             (2, "timeout", "endpointing_timeout"),
@@ -420,7 +453,7 @@ async def test_interruption_stream_reports_barge_in(
         return 0.8, "yes", 30.0
 
     detector.classify = classify  # type: ignore[method-assign]
-    caplog.set_level(logging.INFO, logger="livekit.plugins.duplexjev_detectors")
+    caplog.set_level(logging.DEBUG, logger="livekit.plugins.duplexjev_detectors")
     stream = detector.stream()
     stream.push_frame(_AgentSpeechStartedSentinel())
     stream.push_frame(_pcm(0.4))
@@ -449,9 +482,22 @@ async def test_interruption_stream_reports_barge_in(
         for record in caplog.records
         if record.message == "duplexjev interruption decision"
     ]
-    assert (decision.decision, decision.reason) == ("interrupt", "model")
-    assert decision.stream_id == interruption_logs[-1].stream_id
-    assert decision.overlap_started_at == interruption_logs[-1].overlap_started_at
+    assert decision.levelno == logging.INFO
+    assert (decision.decision, decision.probability, decision.overlap_s) == (
+        "interrupt",
+        0.8,
+        0.4,
+    )
+    assert not hasattr(decision, "question")
+    assert not hasattr(decision, "stream_id")
+    [details] = [
+        record
+        for record in caplog.records
+        if record.message == "duplexjev interruption decision details"
+    ]
+    assert details.levelno == interruption_logs[-1].levelno == logging.DEBUG
+    assert details.stream_id == interruption_logs[-1].stream_id
+    assert details.overlap_started_at == interruption_logs[-1].overlap_started_at
     await stream.aclose()
 
 
@@ -567,8 +613,12 @@ async def test_turn_handling_configures_duplexjev(
 
 
 @pytest.mark.asyncio
-async def test_barge_in_sends_one_english_question(
+@pytest.mark.parametrize(
+    "prompt", [{}, {"lang": "zh", "question_text": "用户想打断吗？"}]
+)
+async def test_barge_in_sends_one_question(
     caplog: pytest.LogCaptureFixture,
+    prompt: dict[str, str],
 ) -> None:
     from livekit.plugins import duplexjev_detectors
 
@@ -585,16 +635,19 @@ async def test_barge_in_sends_one_english_question(
 
     runner, url = await _serve(decide)
     client = ClientSession()
-    caplog.set_level(logging.INFO, logger="livekit.plugins.duplexjev_detectors")
+    caplog.set_level(logging.DEBUG, logger="livekit.plugins.duplexjev_detectors")
     try:
         turn = duplexjev_detectors.TurnDetector(api_url=url, http_session=client)
         turn.set_assistant_said("我先说完")
-        detector = duplexjev_detectors.InterruptionDetector(turn)
+        detector = duplexjev_detectors.InterruptionDetector(turn, **prompt)
+        expected_question = {**BARGE_IN_QUESTION}
+        if prompt:
+            expected_question.update(text=prompt["question_text"], lang=prompt["lang"])
         result = await detector.classify(np.full(800, 8000, np.int16))
         assert result == (0.8, "yes", 30)
-        assert seen[0]["lang"] == "en"
+        assert seen[0]["lang"] == expected_question["lang"]
         assert seen[0]["assistant_said"] == "我先说完"
-        assert seen[0]["questions"] == [BARGE_IN_QUESTION]
+        assert seen[0]["questions"] == [expected_question]
 
         stream = detector.stream()
         try:
@@ -612,6 +665,8 @@ async def test_barge_in_sends_one_english_question(
                 if record.message == "duplexjev interruption"
             ]
             assert seen[1]["assistant_said"] == prediction.agent_said == "我先说完"
+            assert prediction.question == expected_question["text"]
+            assert prediction.question_lang == expected_question["lang"]
         finally:
             await stream.aclose()
     finally:
@@ -771,6 +826,156 @@ async def _advance_vad(
     else:
         event.silence_duration = frame.duration
     await recognition._on_vad_event(event)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "answer,editable,expected",
+    [
+        ("finished", True, "commit"),
+        ("backchannel", True, "skip_removed"),
+        ("backchannel", False, "skip_retained"),
+        ("timeout", True, "commit"),
+        ("http_error", True, "commit"),
+    ],
+)
+async def test_guarded_missing_prediction(restore_resolver, answer, editable, expected):
+    calls = []
+
+    @asynccontextmanager
+    async def post(*args, json, **kwargs):
+        calls.append(json)
+        if answer == "timeout":
+            await asyncio.Event().wait()
+        options = json["questions"][0]["options"]
+        choice = options[2 if answer == "backchannel" else 0]
+
+        async def data():
+            return {"answers": {"turn": {"answer": choice, "probs": {choice: 1}}}}
+
+        yield SimpleNamespace(status=503 if answer == "http_error" else 200, json=data)
+
+    turn = duplexjev_detectors.TurnDetector(
+        guarded=True,
+        prediction_timeout=0.03,
+        http_session=SimpleNamespace(closed=False, post=post),
+    )
+    activity, rec, _ = _realtime_activity(turn=turn, mode=turn, skip_backchannel=True)
+    decisions = []
+    turn.events.on("decision", lambda session, event: decisions.append(event))
+    _use_editable_audio(activity, rec)
+    activity._rt_session.discard_audio_range.return_value = editable
+    rec._endpointing = create_endpointing({"min_delay": 0.04, "max_delay": 0.38})
+    rec._update_turn_detector(turn)
+    commit_ids = []
+    activity._rt_session.commit_audio.side_effect = lambda: commit_ids.append(
+        duplexjev_detectors.get_current_turn_id()
+    )
+    try:
+        speech, silence = _pcm(0.3), _pcm(0.25, 0)
+        _push_realtime_audio(activity, rec, speech)
+        await _advance_vad(
+            rec, speech, sample_index=4800, event_type=vad.VADEventType.START_OF_SPEECH
+        )
+        assert rec._turn_detector_prediction_fut is None
+        _push_realtime_audio(activity, rec, silence)
+        await _advance_vad(
+            rec, silence, sample_index=8800, event_type=vad.VADEventType.END_OF_SPEECH
+        )
+        await _finish_eou(activity, rec)
+        (decision,) = decisions
+        assert len(calls) == 1 and decision.action == expected
+        assert commit_ids == ([decision.turn_id] if expected == "commit" else [])
+        assert activity._generate_reply.call_count == len(commit_ids)
+        activity._rt_session.clear_audio.assert_not_called()
+        if answer in ("timeout", "http_error"):
+            assert decision.reason == (
+                "endpointing_timeout" if answer == "timeout" else "http_error"
+            )
+            assert decision.wait_ms >= 370
+    finally:
+        await rec._aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "label,verdict,expected",
+    [
+        ("background", "long_no", "skip_removed"),
+        ("backchannel", "long_no", "skip_retained"),
+        ("hesitating", "interrupt", "commit"),
+    ],
+)
+async def test_guarded_overlap_uses_current_segment(
+    restore_resolver, label, verdict, expected
+):
+    turn = duplexjev_detectors.TurnDetector(guarded=True)
+    activity, rec, _ = _realtime_activity(turn=turn, mode=turn, skip_backchannel=True)
+    _use_editable_audio(activity, rec)
+    rec._update_turn_detector(turn)
+    decisions = []
+    turn.events.on("decision", lambda _, event: decisions.append(event))
+    try:
+        frame = _pcm(0.6)
+        _push_realtime_audio(activity, rec, frame)
+        rec._on_start_of_agent_speech(time.time())
+        await _advance_vad(
+            rec, frame, sample_index=9600, event_type=vad.VADEventType.START_OF_SPEECH
+        )
+        detector = rec._interruption_detection
+        detector.overlap = interruption._PendingOverlap(
+            time.time(), asyncio.get_running_loop().create_future(), verdict=verdict
+        )
+        detector.overlap.finish()
+        fut = asyncio.get_running_loop().create_future()
+        fut.set_result(
+            _ClassifiedTurnEvent(
+                type="eot_prediction",
+                end_of_turn_probability=1,
+                last_speaking_time=time.time(),
+                turn_class=label,
+                request_id=1,
+            )
+        )
+        rec._turn_detector_prediction_fut = fut
+        silence = _pcm(0.25, 0)
+        _push_realtime_audio(activity, rec, silence)
+        _push_realtime_audio(activity, rec, _pcm(0.1, 4000))
+        await _advance_vad(
+            rec, silence, sample_index=13600, event_type=vad.VADEventType.END_OF_SPEECH
+        )
+        await _finish_eou(activity, rec)
+        assert [d.action for d in decisions] == [expected]
+        assert activity._rt_session.commit_audio.call_count == int(expected == "commit")
+        if expected == "skip_removed":
+            activity._rt_session.discard_audio_range.assert_called_once_with(
+                0, pytest.approx(0.6)
+            )
+        else:
+            activity._rt_session.discard_audio_range.assert_not_called()
+        activity._rt_session.clear_audio.assert_not_called()
+    finally:
+        await rec._aclose()
+
+
+@pytest.mark.parametrize(
+    "probability,discard", [(0.02, True), (0.35, False), (0.9, False)]
+)
+def test_playout_only_excludes_confident_background(probability, discard):
+    session = Mock()
+    audio = interruption._StandaloneAudio(session, object(), 0, quiet_playout_start=0.0)
+    frame = _pcm(1.5)
+    inference = _vad_event(vad.VADEventType.INFERENCE_DONE)
+    inference.samples_index = frame.samples_per_channel
+    inference.frames = [frame]
+    inference.probability = probability
+    audio.observe(inference)
+    audio.observe_playout(inference)
+    audio.finish_playout(1.8)
+    if discard:
+        session.discard_audio_range.assert_called_once_with(0.3, 1.2)
+    else:
+        session.discard_audio_range.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -1009,7 +1214,7 @@ async def test_confirmed_overlap_waits_and_preserves_input_and_playout(
             if record.message == "DuplexJev overlap backchannel retained"
         ]
         assert decision.decision == "backchannel"
-        assert retained.overlap_started_at == decision.overlap_started_at
+        assert retained.overlap_started_at is not None
 
         activity._current_speech = None
         recognition._on_end_of_agent_speech(ended_at=time.time())
@@ -1148,7 +1353,7 @@ async def test_agent_ending_first_releases_user_speech_to_normal_eou(
     restore_resolver,
     caplog,
 ) -> None:
-    caplog.set_level(logging.INFO, logger="livekit.plugins.duplexjev_detectors")
+    caplog.set_level(logging.DEBUG, logger="livekit.plugins.duplexjev_detectors")
     activity, recognition, detector = _realtime_activity()
     started = asyncio.Event()
 
@@ -1185,6 +1390,134 @@ async def test_agent_ending_first_releases_user_speech_to_normal_eou(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("end_during_prediction", [False, True])
+@pytest.mark.parametrize("voiced_tail", [False, True])
+async def test_overlap_negative_must_cover_vad_end(
+    monkeypatch, restore_resolver, end_during_prediction, voiced_tail
+):
+    turn = duplexjev_detectors.TurnDetector(guarded=True, background_vad=Mock())
+    detector = duplexjev_detectors.InterruptionDetector(turn)
+    started = asyncio.Event()
+    release = asyncio.Event()
+    windows = []
+
+    async def evidence(model, pcm):
+        windows.append(pcm.copy())
+        started.set()
+        await release.wait()
+        return "speech" if pcm.any() else "background"
+
+    monkeypatch.setattr(interruption, "_speech_evidence", evidence)
+    classify = AsyncMock(return_value=(0.99, "yes", None))
+    monkeypatch.setattr(detector, "classify", classify)
+    stream = detector.stream()
+    try:
+        stream.push_frame(_AgentSpeechStartedSentinel())
+        stream.push_frame(_OverlapSpeechStartedSentinel(0, 0.0))
+        stream.push_frame(_pcm(0.3, 0))
+        await asyncio.wait_for(started.wait(), 1)
+        if not end_during_prediction:
+            release.set()
+            await asyncio.wait_for(asyncio.shield(stream._inflight), 1)
+        if voiced_tail:
+            stream.push_frame(_pcm(0.15, 8000))
+        stream.push_frame(_pcm(0.2, 0))  # VAD backdates the end past this silence.
+        stream.push_frame(_OverlapSpeechEndedSentinel(0.45 if voiced_tail else 0.3))
+        await asyncio.sleep(0)
+        release.set()
+        event = await asyncio.wait_for(anext(stream), 1)
+        assert event.is_interruption is voiced_tail
+        assert [len(pcm) for pcm in windows] == (
+            [4800, 7200] if voiced_tail else [4800]
+        )
+        if voiced_tail:
+            classify.assert_awaited_once()
+            np.testing.assert_array_equal(classify.await_args.args[0], windows[-1])
+            assert windows[-1][-1] == 8000
+        else:
+            classify.assert_not_awaited()
+    finally:
+        await stream.aclose()
+
+
+@pytest.mark.asyncio
+async def test_final_overlap_prediction_inherits_active_deadline(monkeypatch):
+    detector = duplexjev_detectors.InterruptionDetector(
+        duplexjev_detectors.TurnDetector(prediction_timeout=0.5)
+    )
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    pending = interruption._PendingOverlap(
+        0, asyncio.get_running_loop().create_future()
+    )
+    deadlines = []
+
+    async def classify(pcm, *, assistant_said):
+        deadlines.append(pending.deadline)
+        if len(deadlines) == 1:
+            entered.set()
+            await release.wait()
+            return 0.0, "no", None
+        return 1.0, "yes", None
+
+    monkeypatch.setattr(detector, "classify", classify)
+    stream = interruption.InterruptionStream(
+        detector, pending_overlap=lambda _: pending
+    )
+    try:
+        stream.push_frame(_AgentSpeechStartedSentinel())
+        stream.push_frame(_OverlapSpeechStartedSentinel(0, 0))
+        stream.push_frame(_pcm(0.3))
+        await asyncio.wait_for(entered.wait(), 1)
+        stream.push_frame(_pcm(0.15))
+        stream.push_frame(_OverlapSpeechEndedSentinel(0.45))
+        await asyncio.sleep(0)
+        release.set()
+        event = await asyncio.wait_for(anext(stream), 1)
+        assert event.is_interruption
+        assert len(deadlines) == 2
+        assert deadlines[0] is not None and deadlines[1] == deadlines[0]
+    finally:
+        await stream.aclose()
+
+
+@pytest.mark.asyncio
+async def test_stalled_acoustic_recheck_falls_back_once(monkeypatch, restore_resolver):
+    turn = duplexjev_detectors.TurnDetector(
+        guarded=True, background_vad=Mock(), prediction_timeout=0.03
+    )
+    detector = duplexjev_detectors.InterruptionDetector(turn)
+    entered = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    async def stalled(model, pcm):
+        entered.set()
+        try:
+            await asyncio.Future()
+        finally:
+            cancelled.set()
+
+    monkeypatch.setattr(interruption, "_speech_evidence", stalled)
+    classify = AsyncMock()
+    monkeypatch.setattr(detector, "classify", classify)
+    stream = detector.stream()
+    try:
+        stream.push_frame(_AgentSpeechStartedSentinel())
+        stream.push_frame(_OverlapSpeechStartedSentinel(0, 0.0))
+        stream.push_frame(_pcm(0.3))
+        await asyncio.wait_for(entered.wait(), 1)
+        stream.push_frame(_OverlapSpeechEndedSentinel(0.3))
+        event = await asyncio.wait_for(anext(stream), 0.5)
+        assert isinstance(event, interruption._VADFallback)
+        assert cancelled.is_set()
+        assert stream._inflight is None
+        assert stream._out.empty()
+        classify.assert_not_awaited()
+    finally:
+        await stream.aclose()
+
+
+@pytest.mark.asyncio
 async def test_interruption_timeout_falls_back_to_native_vad(
     restore_resolver, caplog
 ) -> None:
@@ -1206,7 +1539,7 @@ async def test_interruption_timeout_falls_back_to_native_vad(
 
     detector.classify = classify
     activity._fallback_to_vad_interruption = mark_fallback
-    caplog.set_level(logging.INFO, logger="livekit.plugins.duplexjev_detectors")
+    caplog.set_level(logging.DEBUG, logger="livekit.plugins.duplexjev_detectors")
     try:
         await _start_overlap(activity, recognition)
         recognition._push_audio(_pcm(0.4))
@@ -1228,8 +1561,11 @@ async def test_interruption_timeout_falls_back_to_native_vad(
         [prediction, decision] = [
             record
             for record in caplog.records
-            if record.message.startswith("duplexjev interruption")
+            if record.message
+            in ("duplexjev interruption", "duplexjev interruption decision")
         ]
+        assert prediction.levelno == logging.DEBUG
+        assert decision.levelno == logging.WARNING
         assert (prediction.outcome, prediction.reason) == (
             "fallback",
             "request_timeout",

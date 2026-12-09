@@ -33,7 +33,11 @@ from livekit.agents.inference.interruption import (
     _OverlapSpeechStartedSentinel,
 )
 from livekit.agents.voice.agent_activity import AgentActivity
-from livekit.agents.voice.audio_recognition import AudioRecognition, _EndOfTurnInfo
+from livekit.agents.voice.audio_recognition import (
+    AudioRecognition,
+    _EndOfTurnInfo,
+    _TurnCompletion,
+)
 
 from .client import (
     BARGE_IN_QUESTION,
@@ -45,7 +49,15 @@ from .client import (
     wav16k,
 )
 from .log import logger
-from .turn_detector import TurnDetector, _ClassifiedTurnEvent
+from .turn_detector import (
+    TurnDecision,
+    TurnDetector,
+    TurnDetectorStream,
+    _BACKGROUND_MAX_PROBABILITY,
+    _ClassifiedTurnEvent,
+    _speech_evidence,
+    _current_turn_id,
+)
 
 # The hosted gateway is one shot and often takes 2–3 s. Ask after a short
 # overlap, then again once a second, instead of polling every 100 ms.
@@ -66,6 +78,12 @@ class InterruptionDetector:
 
     ``stream()`` speaks LiveKit's interruption protocol: ``push_frame``, async
     iteration of ``OverlappingSpeechEvent``, and ``aclose``.
+
+    Args:
+        turn_detector: Supplies the gateway, timeout, and conversation context.
+        threshold: Minimum P(yes) for an interruption.
+        question_text: Override the prompt for the fixed yes/no question.
+        lang: Gateway language code. Defaults to ``en``.
     """
 
     def __init__(
@@ -73,6 +91,8 @@ class InterruptionDetector:
         turn_detector: TurnDetector,
         *,
         threshold: float = 0.5,
+        question_text: str | None = None,
+        lang: str = "en",
     ) -> None:
         if not 0.0 <= threshold <= 1.0:
             raise ValueError("threshold must be between 0 and 1")
@@ -81,6 +101,13 @@ class InterruptionDetector:
         self._headers = dict(turn_detector._headers)
         self._timeout = turn_detector._prediction_timeout
         self.threshold = threshold
+        self._question = {
+            **BARGE_IN_QUESTION,
+            "text": BARGE_IN_QUESTION["text"]
+            if question_text is None
+            else question_text,
+            "lang": lang,
+        }
 
     @property
     def model(self) -> str:
@@ -100,8 +127,8 @@ class InterruptionDetector:
         payload: dict[str, Any] = {
             "audio_b64": base64.b64encode(wav16k(pcm)).decode(),
             "format": "wav",
-            "lang": "en",
-            "questions": [BARGE_IN_QUESTION],
+            "lang": self._question["lang"],
+            "questions": [self._question],
         }
         if assistant_said is None:
             assistant_said = self._turn.assistant_said
@@ -119,7 +146,7 @@ class InterruptionDetector:
                     resp.request_info, resp.history, status=resp.status
                 )
             data = await resp.json()
-        answer, scores = decision_answer(data, BARGE_IN_QUESTION)
+        answer, scores = decision_answer(data, self._question)
         if "yes" not in scores:
             raise InvalidGatewayResponse("missing yes probability for barge_in")
         server_ms = data.get("ms")
@@ -139,6 +166,8 @@ class _PendingOverlap:
     started_at: float
     done: asyncio.Future[None]
     deadline: float | None = None
+    verdict: str | None = None
+    eou_deadline: float | None = None
 
     def finish(self) -> None:
         if not self.done.done():
@@ -175,6 +204,7 @@ class InterruptionStream:
         self._requests = 0
         self._inflight: asyncio.Task[None] | None = None
         self._negative: tuple[float, float | None, float] | None = None
+        self._checked_end = 0
         self._started_at: float | None = None
         self._overlap_mark = 0
         self._overlap_end: int | None = None
@@ -186,7 +216,8 @@ class InterruptionStream:
         extra: dict[str, Any] = {
             "stream_id": self._stream_id,
             "overlap_started_at": self._started_at,
-            "question": BARGE_IN_QUESTION["text"],
+            "question": self._detector._question["text"],
+            "question_lang": self._detector._question["lang"],
             "threshold": self._detector.threshold,
         }
         if self._agent_said:
@@ -301,14 +332,17 @@ class InterruptionStream:
                 spoken_samples, self._overlap_samples()
             )
         self._end_pending = True
-        if self._inflight is not None:
-            return
-        if self._negative is not None:
-            probability, server_ms, elapsed = self._negative
-            self._settle_no(probability, server_ms, elapsed)
+        if self._inflight is None:
+            self._finish_overlap()
+
+    def _finish_overlap(self, deadline: float | None = None) -> None:
+        # A negative prediction applies only to the snapshot it examined.
+        end = self._overlap_mark + self._overlap_samples()
+        if self._negative is not None and self._checked_end >= end:
+            self._settle_no(*self._negative)
             return
         if self._overlap_samples() >= int(_SHORT_OVERLAP_S * SAMPLE_RATE):
-            self._start_request()
+            self._start_request(deadline)
             return
         self._emit(False, 0.0, None, 0.0, reason="too_short")
 
@@ -326,22 +360,32 @@ class InterruptionStream:
             return
         self._start_request()
 
-    def _start_request(self) -> None:
-        pcm = self._window()
+    def _start_request(self, deadline: float | None = None) -> None:
+        end = self._overlap_mark + self._overlap_samples()
+        pcm = self._window(end)
         if len(pcm) == 0:
+            if self._end_pending:
+                self._emit(False, 0.0, None, 0.0, reason="empty_audio", fallback=True)
             return
         self._requests += 1
+        self._negative = None
+        self._checked_end = end
+        if deadline is None:
+            deadline = time.monotonic() + self._detector._timeout
         if self._pending is not None:
-            self._pending.deadline = time.monotonic() + self._detector._timeout
+            if self._pending.eou_deadline is not None:
+                deadline = min(deadline, self._pending.eou_deadline)
+            self._pending.deadline = deadline
         gen = self._gen
         self._inflight = asyncio.create_task(
-            self._decide(gen, pcm, self._agent_said), name="duplexjev_barge_in_request"
+            self._decide(gen, pcm, self._agent_said, deadline),
+            name="duplexjev_barge_in_request",
         )
 
     def _cancel_request(self, reason: str) -> None:
         task, self._inflight = self._inflight, None
         if task is not None and not task.done():
-            logger.info(
+            logger.debug(
                 "duplexjev interruption",
                 extra={
                     "stream_id": self._stream_id,
@@ -353,11 +397,23 @@ class InterruptionStream:
             )
             task.cancel()
 
-    async def _decide(self, gen: int, pcm: np.ndarray, assistant_said: str) -> None:
+    async def _predict(
+        self, pcm: np.ndarray, assistant_said: str
+    ) -> tuple[float, str, float | None]:
+        if (
+            await _speech_evidence(self._detector._turn._background_vad, pcm)
+            == "background"
+        ):
+            return 0.0, "no", None
+        return await self._detector.classify(pcm, assistant_said=assistant_said)
+
+    async def _decide(
+        self, gen: int, pcm: np.ndarray, assistant_said: str, deadline: float
+    ) -> None:
         started = time.perf_counter()
         try:
-            probability, answer, server_ms = await self._detector.classify(
-                pcm, assistant_said=assistant_said
+            probability, answer, server_ms = await asyncio.wait_for(
+                self._predict(pcm, assistant_said), timeout=deadline - time.monotonic()
             )
             failed: Exception | None = None
         except asyncio.CancelledError:
@@ -369,6 +425,8 @@ class InterruptionStream:
             return
         if self._inflight is asyncio.current_task():
             self._inflight = None
+        if self._pending is not None:
+            self._pending.deadline = None
         elapsed = time.perf_counter() - started
         if failed is not None:
             reason = (
@@ -388,10 +446,10 @@ class InterruptionStream:
             }
             if isinstance(failed, aiohttp.ClientResponseError):
                 extra["http_status"] = failed.status
-            logger.warning("duplexjev interruption", extra=extra)
+            logger.debug("duplexjev interruption", extra=extra)
             self._emit(False, 0.0, None, elapsed, reason=reason, fallback=True)
             return
-        logger.info(
+        logger.debug(
             "duplexjev interruption",
             extra={
                 "answer": answer,
@@ -408,7 +466,7 @@ class InterruptionStream:
             return
         self._negative = (probability, server_ms, elapsed)
         if self._end_pending:
-            self._settle_no(probability, server_ms, elapsed)
+            self._finish_overlap(deadline)
 
     def _settle_no(
         self, probability: float, server_ms: float | None, elapsed: float
@@ -419,6 +477,7 @@ class InterruptionStream:
             self._overlap = False
             self._end_pending = False
             if self._pending is not None:
+                self._pending.verdict = "long_no"
                 self._pending.finish()
             return
         self._emit(False, probability, server_ms, elapsed)
@@ -426,8 +485,17 @@ class InterruptionStream:
     def _log_decision(
         self, decision: str, reason: str, *, probability: float | None = None
     ) -> None:
-        logger.info(
-            "duplexjev interruption decision",
+        overlap_s = round(self._overlap_samples() / SAMPLE_RATE, 3)
+        summary: dict[str, Any] = {"decision": decision, "overlap_s": overlap_s}
+        if probability is not None:
+            summary["probability"] = round(probability, 3)
+        if reason != "model":
+            summary["reason"] = reason
+        log = logger.warning if decision == "vad_fallback" else logger.info
+        log("duplexjev interruption decision", extra=summary)
+
+        logger.debug(
+            "duplexjev interruption decision details",
             extra={
                 "stream_id": self._stream_id,
                 "overlap_started_at": self._started_at,
@@ -435,7 +503,7 @@ class InterruptionStream:
                 "reason": reason,
                 "probability": probability,
                 "num_requests": self._requests,
-                "overlap_s": round(self._overlap_samples() / SAMPLE_RATE, 3),
+                "overlap_s": overlap_s,
             },
         )
 
@@ -526,13 +594,10 @@ class InterruptionStream:
         )
         return end - self._overlap_mark
 
-    def _window(self) -> np.ndarray:
+    def _window(self, end: int) -> np.ndarray:
         if not self._chunks:
             return np.zeros(0, np.int16)
         pcm = np.concatenate(self._chunks)
-        end = self._origin + self._n
-        if self._overlap_end is not None:
-            end = min(end, self._overlap_end)
         begin = max(
             self._overlap_mark - int(_PREFIX_S * SAMPLE_RATE),
             end - int(_WINDOW_S * SAMPLE_RATE),
@@ -589,6 +654,39 @@ class _StandaloneAudio:
     start: float | None = None
     end: float | None = None
     playout_end: float | None = None
+    quiet_playout_start: float | None = None
+    audible: bool = False
+
+    def observe_playout(self, ev: vad.VADEvent) -> None:
+        if self.quiet_playout_start is None or not self.valid:
+            return
+        if ev.type == vad.VADEventType.START_OF_SPEECH:
+            self.quiet_playout_start = None
+        elif ev.type == vad.VADEventType.INFERENCE_DONE:
+            if (
+                ev.speaking
+                or not 0 <= ev.probability < _BACKGROUND_MAX_PROBABILITY
+                or ev.raw_accumulated_speech > 0
+            ):
+                self.quiet_playout_start = None
+            elif not self.audible:
+                self.audible = any(
+                    np.any(
+                        np.abs(np.frombuffer(f.data, np.int16).astype(np.int32)) > 100
+                    )
+                    for f in ev.frames
+                )
+
+    def finish_playout(self, position: float) -> None:
+        start = self.quiet_playout_start
+        self.quiet_playout_start = None
+        if start is None or not self.valid or not self.audible:
+            return
+        # Keep boundary context for speech that VAD has not seen yet.
+        end = min(position, self.origin + self.processed) - _PREFIX_S
+        discard = getattr(self.session, "discard_audio_range", None)
+        if start + _PREFIX_S < end and callable(discard):
+            discard(start + _PREFIX_S, end)
 
     def observe(self, ev: vad.VADEvent) -> None:
         if not self.valid:
@@ -631,6 +729,7 @@ _original_clear_user_turn = getattr(AudioRecognition, "_clear_user_turn", None)
 _original_push_audio = AudioRecognition._push_audio
 _original_on_vad_event = AudioRecognition._on_vad_event
 _original_on_end_of_agent_speech = AudioRecognition._on_end_of_agent_speech
+_original_on_start_of_agent_speech = AudioRecognition._on_start_of_agent_speech
 _preservation_hooks_available = all(
     callable(hook)
     for hook in (
@@ -742,6 +841,32 @@ def _install_hooks(preserve_backchannel_audio: bool) -> None:
         AudioRecognition._clear_user_turn = _clear_user_turn  # type: ignore[method-assign]
 
 
+def _install_guarded_hooks() -> None:
+    AgentActivity.on_end_of_turn = _on_end_of_turn  # type: ignore[method-assign]
+    AudioRecognition._run_eou_detection = _run_eou_detection  # type: ignore[method-assign]
+    AudioRecognition._clear_user_turn = _clear_user_turn  # type: ignore[method-assign]
+    AudioRecognition._push_audio = _push_audio  # type: ignore[method-assign]
+    AudioRecognition._on_vad_event = _on_vad_event  # type: ignore[method-assign]
+    AudioRecognition._on_end_of_agent_speech = _on_end_of_agent_speech  # type: ignore[method-assign]
+    AudioRecognition._on_start_of_agent_speech = _on_start_of_agent_speech  # type: ignore[method-assign]
+
+
+def _guarded_stream(rec: AudioRecognition | None) -> TurnDetectorStream | None:
+    if rec is None or rec._closing.is_set() or rec._stt is not None:
+        return None
+    stream = rec._turn_detector_stream
+    if (
+        isinstance(stream, TurnDetectorStream)
+        and stream._detector.guarded
+        and rec._vad_base_turn_detection
+        and isinstance(rec._hooks, AgentActivity)
+        and rec._hooks._rt_session is not None
+        and not rec._hooks._rt_turn_detection_enabled
+    ):
+        return stream
+    return None
+
+
 def _resolve_interruption_detection(
     self: AgentActivity,
 ) -> (
@@ -850,6 +975,11 @@ def _on_overlap_speech(self: AgentActivity, ev: OverlappingSpeechEvent) -> None:
     else:
         _original_on_overlap_speech(self, ev)
     if overlap is not None:
+        overlap.verdict = (
+            "interrupt"
+            if ev.is_interruption and not isinstance(ev, _VADFallback)
+            else None
+        )
         overlap.finish()
 
 
@@ -871,7 +1001,9 @@ def _push_audio(
     stt_frame: rtc.AudioFrame | None = None,
 ) -> None:
     channel = self._vad_ch
-    if channel is not None and _skip_standalone_enabled(self._session):
+    if channel is not None and (
+        _skip_standalone_enabled(self._session) or _guarded_stream(self)
+    ):
         if isinstance(activity := self._hooks, AgentActivity):
             session = activity._rt_session
             audio = _standalone_audio.get(self)
@@ -885,7 +1017,13 @@ def _push_audio(
                     else 0.0
                 )
                 _standalone_audio[self] = _StandaloneAudio(
-                    session, channel, origin, valid=isinstance(position, float)
+                    session,
+                    channel,
+                    origin,
+                    valid=isinstance(position, float),
+                    quiet_playout_start=origin
+                    if self._agent_speaking and _guarded_stream(self)
+                    else None,
                 )
             elif audio.session is not session:
                 audio.valid = False
@@ -896,14 +1034,27 @@ async def _on_vad_event(self: AudioRecognition, ev: vad.VADEvent) -> None:
     audio = _standalone_audio.get(self)
     if audio is not None and audio.vad_input is self._vad_ch:
         audio.observe(ev)
+        audio.observe_playout(ev)
     await _original_on_vad_event(self, ev)
 
 
-def _on_end_of_agent_speech(self: AudioRecognition, *, ended_at: float) -> None:
+def _on_start_of_agent_speech(self: AudioRecognition, started_at: float) -> None:
+    audio = _standalone_audio.get(self)
+    if audio is not None and not self._agent_speaking and _guarded_stream(self):
+        position = getattr(audio.session, "audio_input_position", None)
+        audio.quiet_playout_start = (
+            position if isinstance(position, float) and not self._speaking else None
+        )
+        audio.audible = False
+    _original_on_start_of_agent_speech(self, started_at=started_at)
+
+
+def _on_end_of_agent_speech(self: AudioRecognition, ended_at: float) -> None:
     audio = _standalone_audio.get(self)
     if audio is not None and self._agent_speaking:
         position = getattr(audio.session, "audio_input_position", None)
         if isinstance(position, float):
+            audio.finish_playout(position)
             audio.playout_end = position
         else:
             audio.valid = False
@@ -948,7 +1099,10 @@ def _standalone_backchannel(
 
 
 def _discard_standalone_audio(
-    recognition: AudioRecognition, session: llm.RealtimeSession
+    recognition: AudioRecognition,
+    session: llm.RealtimeSession,
+    *,
+    allow_overlap: bool = False,
 ) -> bool:
     audio = _standalone_audio.get(recognition)
     if (
@@ -958,7 +1112,11 @@ def _discard_standalone_audio(
         or not audio.valid
         or audio.start is None
         or audio.end is None
-        or (audio.playout_end is not None and audio.start < audio.playout_end)
+        or (
+            not allow_overlap
+            and audio.playout_end is not None
+            and audio.start < audio.playout_end
+        )
     ):
         return False
     discard = getattr(session, "discard_audio_range", None)
@@ -976,6 +1134,71 @@ def _reset_standalone_turn(recognition: AudioRecognition | None) -> None:
 def _on_end_of_turn(self: AgentActivity, info: _EndOfTurnInfo) -> bool:
     recognition = self._audio_recognition
     detector = _preserving_detector(recognition)
+    stream = _guarded_stream(recognition)
+    if (
+        stream is not None
+        and recognition is not None
+        and not info.skip_reply
+        and info.completion is None
+        and not self._new_turns_blocked
+        and not self._scheduling_paused
+        and not recognition._speaking
+        and recognition._end_of_turn_task is asyncio.current_task()
+    ):
+        prediction = recognition._turn_detector_prediction_fut
+        event = (
+            prediction.result()
+            if prediction and prediction.done() and not prediction.cancelled()
+            else None
+        )
+        classified = isinstance(event, _ClassifiedTurnEvent)
+        overlap = detector.overlap if detector is not None else None
+        background = (
+            classified
+            and event.turn_class == "background"
+            and not (overlap and overlap.verdict == "interrupt")
+        )
+        standalone = _standalone_backchannel(self, info)
+        retained = overlap is not None and (
+            info.backchannel_over_agent
+            or (
+                overlap.verdict == "long_no"
+                and classified
+                and event.turn_class == "backchannel"
+            )
+        )
+        action = "commit"
+        reason = stream.last_reason
+        if background or standalone is not None:
+            removed = _discard_standalone_audio(
+                recognition, self._rt_session, allow_overlap=background
+            )
+            action = "skip_removed" if removed else "skip_retained"
+        elif retained:
+            action, reason = "skip_retained", "overlap_backchannel"
+        if detector is not None:
+            detector.overlap = None
+        _reset_standalone_turn(recognition)
+        decision = TurnDecision(
+            stream.turn_id,
+            action,
+            reason,
+            round(
+                1000
+                * max(
+                    0.0, time.time() - (recognition._last_speaking_time or time.time())
+                )
+            ),
+            stream.speech_confirmed,
+        )
+        stream._detector.events.emit("decision", self._session, decision)
+        if action != "commit":
+            return True
+        token = _current_turn_id.set(stream.turn_id)
+        try:
+            return _original_on_end_of_turn(self, info)
+        finally:
+            _current_turn_id.reset(token)
     if detector is not None and (overlap := detector.overlap) is not None:
         detector.overlap = None
         if (
@@ -1023,21 +1246,41 @@ def _run_eou_detection(
     *,
     trigger: Literal["vad", "stt", "manual"],
     skip_reply: bool = False,
+    completion: _TurnCompletion | None = None,
 ) -> None:
+    if (
+        trigger == "vad"
+        and not self._turn_detector_flushed
+        and (stream := _guarded_stream(self)) is not None
+    ):
+        prediction = self._turn_detector_prediction_fut
+        if (
+            prediction is None
+            or prediction.cancelled()
+            or (prediction.done() and prediction.exception())
+        ):
+            self._turn_detector_prediction_fut = stream.predict(chat_ctx)
     detector = _preserving_detector(self)
     overlap = detector.overlap if detector is not None else None
     if trigger != "vad" or detector is None or overlap is None or overlap.done.done():
-        _original_run_eou(self, chat_ctx, trigger=trigger, skip_reply=skip_reply)
+        _original_run_eou(
+            self,
+            chat_ctx,
+            trigger=trigger,
+            skip_reply=skip_reply,
+            completion=completion,
+        )
         return
 
     # The overlap-end sentinel may still be queued when the VAD calls EOU.
     # Bound the wait by the active inference deadline or one request budget.
-    now = time.monotonic()
-    deadline = (
-        overlap.deadline
-        if overlap.deadline is not None
-        else now + detector.detector._timeout
-    )
+    if overlap.eou_deadline is None:
+        overlap.eou_deadline = (
+            overlap.deadline
+            if overlap.deadline is not None
+            else time.monotonic() + detector.detector._timeout
+        )
+    deadline = overlap.eou_deadline
 
     async def wait_for_overlap() -> None:
         closing = asyncio.create_task(self._closing.wait())
@@ -1067,7 +1310,13 @@ def _run_eou_detection(
             # The EOU deadline can expire before the HTTP timeout reaches the stream.
             cast(AgentActivity, self._hooks)._fallback_to_vad_interruption()
         self._end_of_turn_task = None
-        _original_run_eou(self, chat_ctx, trigger=trigger, skip_reply=skip_reply)
+        _original_run_eou(
+            self,
+            chat_ctx,
+            trigger=trigger,
+            skip_reply=skip_reply,
+            completion=completion,
+        )
 
     if self._end_of_turn_task is not None:
         self._end_of_turn_task.cancel()

@@ -16,15 +16,17 @@ import base64
 import itertools
 import os
 import time
+from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import Any, Callable
+from functools import partial
+from typing import Any, Callable, Literal
 from uuid import uuid4
 
 import aiohttp
 import numpy as np
 
 from livekit import rtc
-from livekit.agents import DEFAULT_API_CONNECT_OPTIONS, APIConnectOptions
+from livekit.agents import DEFAULT_API_CONNECT_OPTIONS, APIConnectOptions, vad
 from livekit.agents.language import LanguageCode
 from livekit.agents.llm import ChatContext
 from livekit.agents.voice.turn import TurnDetectionEvent
@@ -54,6 +56,63 @@ class _ClassifiedTurnEvent(TurnDetectionEvent):
     request_id: int
 
 
+@dataclass(frozen=True)
+class TurnDecision:
+    turn_id: str
+    action: str
+    reason: str
+    wait_ms: int
+    speech_confirmed: bool
+
+
+# LiveKit starts the provider commit task in the deciding task's context.
+_current_turn_id: ContextVar[str | None] = ContextVar("duplexjev_turn_id", default=None)
+
+# With Silero's 0.5 onset, keep the middle band as uncertain.
+_BACKGROUND_MAX_PROBABILITY = 0.25
+
+
+def get_current_turn_id() -> str | None:
+    """Local guarded turn that scheduled the current realtime commit, if any."""
+    return _current_turn_id.get()
+
+
+async def _speech_evidence(model: vad.VAD | None, pcm: np.ndarray) -> str:
+    """Recheck a whole candidate with fresh acoustic state. Ambiguity preserves audio."""
+    if model is None or len(pcm) < SAMPLE_RATE * 0.15:
+        return "unknown"
+    try:
+        stream = model.stream()
+        try:
+            # Pad the final inference window, so quiet or voiced tails are inspected.
+            frame = rtc.AudioFrame(pcm.tobytes(), SAMPLE_RATE, 1, len(pcm))
+            stream.push_frame(frame)
+            stream.push_frame(rtc.AudioFrame.create(SAMPLE_RATE, 1, SAMPLE_RATE // 10))
+            stream.end_input()
+            peak = 0.0
+            covered = 0.0
+            async for event in stream:
+                if event.type == vad.VADEventType.START_OF_SPEECH:
+                    return "speech"
+                if event.type == vad.VADEventType.INFERENCE_DONE:
+                    if not 0 <= event.probability <= 1:
+                        return "unknown"
+                    peak = max(peak, event.probability)
+                    covered += sum(f.duration for f in event.frames)
+                    if peak >= 0.5:
+                        return "speech"
+            if (
+                covered + 1 / SAMPLE_RATE >= frame.duration
+                and peak < _BACKGROUND_MAX_PROBABILITY
+            ):
+                return "background"
+        finally:
+            await stream.aclose()
+    except Exception:
+        logger.debug("acoustic recheck unavailable", exc_info=True)
+    return "unknown"
+
+
 class TurnDetector:
     """Audio end-of-turn detection through a DuplexJev ``/v1/decide`` gateway.
 
@@ -74,7 +133,12 @@ class TurnDetector:
         prediction_timeout: How long LiveKit waits before committing without a
             prediction. Defaults to 4 s for the hosted API and 1 s otherwise.
         fallback_probability: P(finished) reported when the gateway fails.
+        guarded: Recheck missing VAD-end predictions and use the maximum silence
+            delay on failure in client-controlled realtime sessions.
+        background_vad: Optional local probability-producing VAD for guarded turns.
         http_session: ``aiohttp.ClientSession`` to reuse.
+        question_text: Override the prompt for the fixed four-way turn question.
+        lang: Gateway language code. Defaults to ``en``.
     """
 
     def __init__(
@@ -88,7 +152,11 @@ class TurnDetector:
         trim_silence: bool = True,
         prediction_timeout: float | None = None,
         fallback_probability: float = 1.0,
+        guarded: bool = False,
+        background_vad: vad.VAD | None = None,
         http_session: aiohttp.ClientSession | None = None,
+        question_text: str | None = None,
+        lang: str = "en",
     ) -> None:
         api_url = api_url or os.environ.get("DUPLEXJEV_API_URL") or DEFAULT_URL
         self._base_url = api_url.rstrip("/")
@@ -114,8 +182,23 @@ class TurnDetector:
                 "Using the free DuplexJev trial API. For a live agent, serve the model "
                 "behind `duplexjev gateway` and pass its URL."
             )
-        self._fallback_probability = fallback_probability
+        self.guarded = guarded
+        self.events = rtc.EventEmitter[Literal["decision"]]()
+        self._background_vad = background_vad if guarded else None
+        self._fallback_probability = 0.0 if guarded else fallback_probability
+        if guarded:
+            from .interruption import _install_guarded_hooks
+
+            _install_guarded_hooks()
         self._http_session = http_session
+        default_question = TURN_QUESTION["en"]
+        self._question = {
+            **default_question,
+            "text": default_question["text"]
+            if question_text is None
+            else question_text,
+            "lang": lang,
+        }
 
         self._model_name = "DuplexJev"
         self.last_answers: dict[str, Any] = {}
@@ -167,7 +250,7 @@ class TurnDetector:
 
     @property
     def questions(self) -> list[dict[str, Any]]:
-        question = TURN_QUESTION["en"]
+        question = self._question
         return [{**question, "options": list(question["options"])}]
 
     def stream(
@@ -213,6 +296,12 @@ class TurnDetectorStream:
         self._request_id: int | None = None
         self._request_fut: asyncio.Future[TurnDetectionEvent] | None = None
         self._request_task: asyncio.Task[None] | None = None
+        self._tasks: set[asyncio.Task[None]] = set()
+        self._deadline: asyncio.TimerHandle | None = None
+        self.turn_id = uuid4().hex
+        self.last_reason = "missing_prediction"
+        self.speech_confirmed = False
+        self._resumed = False
 
         self.last_answers: dict[str, Any] = {}
         self.last_server_ms: float | None = None
@@ -282,17 +371,22 @@ class TurnDetectorStream:
             self._n_samples -= len(dropped)
             self._origin += len(dropped)
 
-    def _window(self) -> np.ndarray:
+    def _window(self, *, acoustic: bool = False) -> np.ndarray:
         if not self._chunks:
             return np.zeros(0, np.int16)
         pcm = np.concatenate(self._chunks)
         end = self._origin + self._n_samples
         begin = end - int(self._detector._window_s * SAMPLE_RATE)
         if self._turn_mark is not None:
-            begin = max(begin, self._turn_mark)
+            pre_roll = SAMPLE_RATE // 5 if acoustic else 0
+            begin = max(begin, self._turn_mark - pre_roll)
         begin = max(begin, self._origin)
         window = pcm[begin - self._origin :]
-        return trim_leading_silence(window) if self._detector._trim_silence else window
+        return (
+            trim_leading_silence(window)
+            if self._detector._trim_silence and not acoustic
+            else window
+        )
 
     def _clear_audio(self) -> None:
         self._chunks = []
@@ -315,6 +409,8 @@ class TurnDetectorStream:
 
     def on_start_of_user_speech(self, started_at: float, *, new_turn: bool) -> None:
         """Start a new audio window if the agent spoke between user utterances."""
+        if not new_turn:
+            self._resumed = True
         if new_turn or self._agent_spoke_since_user_speech(started_at):
             self.on_start_of_turn(started_at)
 
@@ -341,7 +437,10 @@ class TurnDetectorStream:
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[TurnDetectionEvent] = loop.create_future()
         if self._closed:
-            event = self._event(1.0)
+            self.last_reason = "stream_closed"
+            event = self._event(
+                self._detector._fallback_probability if self._detector.guarded else 1.0
+            )
             self._log_result(next(self._ids), event, "fallback", reason="stream_closed")
             fut.set_result(event)
             return fut
@@ -362,10 +461,27 @@ class TurnDetectorStream:
                 reason="empty_audio",
             )
             return fut
+        acoustic_pcm = None
+        if self._detector.guarded:
+            # Resolve the same future before LiveKit's own fail-open timeout.
+            self._deadline = loop.call_later(
+                self.prediction_timeout, partial(self.cancel_inference, timed_out=True)
+            )
+            end = self._origin + self._n_samples
+            if (
+                self._detector._background_vad is not None
+                and self._turn_mark is not None
+                and self._turn_mark >= self._origin
+                and end - self._turn_mark + SAMPLE_RATE // 5
+                <= self._detector._window_s * SAMPLE_RATE
+            ):
+                acoustic_pcm = self._window(acoustic=True)
         self._request_task = asyncio.create_task(
-            self._run(request_id, wav16k(pcm), self._last_audio_at, said),
+            self._run(request_id, wav16k(pcm), self._last_audio_at, said, acoustic_pcm),
             name="duplexjev_turn_predict",
         )
+        self._tasks.add(self._request_task)
+        self._request_task.add_done_callback(self._tasks.discard)
         return fut
 
     def cancel_inference(
@@ -387,6 +503,10 @@ class TurnDetectorStream:
         """Forget the buffered audio and any in-flight request."""
         self.cancel_inference(reason=reason or "flush")
         self._clear_audio()
+        self.turn_id = uuid4().hex
+        self.last_reason = "missing_prediction"
+        self.speech_confirmed = False
+        self._resumed = False
 
     def end_input(self) -> None:
         self.flush(reason="end_input")
@@ -394,6 +514,7 @@ class TurnDetectorStream:
 
     async def aclose(self) -> None:
         self.end_input()
+        await asyncio.gather(*self._tasks, return_exceptions=True)
 
     async def _run(
         self,
@@ -401,13 +522,38 @@ class TurnDetectorStream:
         wav: bytes,
         last_audio_at: float | None,
         assistant_said: str,
+        acoustic_pcm: np.ndarray | None = None,
     ) -> None:
         det = self._detector
+        if acoustic_pcm is not None:
+            evidence = await _speech_evidence(det._background_vad, acoustic_pcm)
+            if request_id != self._request_id:
+                return
+            self.speech_confirmed |= evidence == "speech"
+            if (
+                evidence == "background"
+                and not self.speech_confirmed
+                and not self._resumed
+            ):
+                self._resolve(
+                    request_id,
+                    _ClassifiedTurnEvent(
+                        type="eot_prediction",
+                        end_of_turn_probability=1.0,
+                        last_speaking_time=time.time(),
+                        turn_class="background",
+                        request_id=request_id,
+                    ),
+                    "background",
+                    turn_class="background",
+                )
+                return
+        (question,) = det.questions
         payload: dict[str, Any] = {
             "audio_b64": base64.b64encode(wav).decode(),
             "format": "wav",
-            "lang": "en",
-            "questions": det.questions,
+            "lang": question["lang"],
+            "questions": [question],
         }
         if assistant_said:
             payload["assistant_said"] = assistant_said
@@ -431,7 +577,6 @@ class TurnDetectorStream:
                     )
                     return
                 data = await resp.json()
-            question = TURN_QUESTION["en"]
             turn_answer, scores = decision_answer(data, question)
             probabilities = {
                 label: scores.get(option, 0.0)
@@ -442,6 +587,10 @@ class TurnDetectorStream:
                 1.0, probabilities["finished"] + probabilities["backchannel"]
             )
             turn_class = max(probabilities, key=probabilities.__getitem__)
+            if det.guarded and turn_class in ("not_finished", "hesitating"):
+                p_finished = probabilities["finished"]
+            elif det.guarded and turn_class == "backchannel":
+                p_finished = max(det._unlikely_threshold, p_finished)
             server_ms = data.get("ms")
             inference_duration = (
                 float(server_ms) / 1000 if server_ms is not None else None
@@ -504,6 +653,10 @@ class TurnDetectorStream:
         if request_id != self._request_id:
             return
         fut = self._request_fut
+        if self._deadline is not None:
+            self._deadline.cancel()
+            self._deadline = None
+        self.last_reason = details.get("turn_class") or details.get("reason") or outcome
         self._request_id = self._request_fut = self._request_task = None
         self._log_result(request_id, event, outcome, **details)
         if fut is not None and not fut.done():
@@ -512,17 +665,31 @@ class TurnDetectorStream:
     def _log_result(
         self, request_id: int, event: TurnDetectionEvent, outcome: str, **details: Any
     ) -> None:
-        log = (
-            logger.warning
-            if "error_type" in details or "http_status" in details
-            else logger.info
-        )
-        log(
-            "duplexjev turn",
+        summary = {
+            key: details[key]
+            for key in ("server_ms", "reason", "http_status", "error_type")
+            if key in details
+        }
+        if isinstance(event, _ClassifiedTurnEvent):
+            summary["turn_class"] = event.turn_class
+            if "probabilities" in details:
+                summary["confidence"] = round(
+                    details["probabilities"][event.turn_class], 3
+                )
+        else:
+            summary["outcome"] = outcome
+        if "error_type" in details or "http_status" in details:
+            logger.warning("duplexjev turn", extra=summary)
+        elif outcome != "cancelled":
+            logger.info("duplexjev turn", extra=summary)
+
+        logger.debug(
+            "duplexjev turn details",
             extra={
                 "stream_id": self._stream_id,
                 "request_id": request_id,
-                "question": TURN_QUESTION["en"]["text"],
+                "question": self._detector._question["text"],
+                "question_lang": self._detector._question["lang"],
                 "outcome": outcome,
                 "probability": event.end_of_turn_probability,
                 "unlikely_threshold": self._detector._unlikely_threshold,

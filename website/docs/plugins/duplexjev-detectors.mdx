@@ -96,17 +96,23 @@ Aliyun 示例使用 `aliyun.QwenAudioRealtime(..., turn_detection=None)`，Omni 
 
 在 Aliyun 客户端控制回合的 realtime 会话中，可在配置 DuplexJev 回合检测器时同时设置 `skip_reply_on_backchannel=True`。识别为附和的独立回合会跳过回复，只移除该回合的语音。此前保留的重叠音频和下一句已到达的帧仍可随下个正常回合提交。音频区间无法可靠定位时，按正常回合处理。
 
-重叠大约 0.3 秒后发出第一次请求，之后最多再问两次，每次间隔 1 秒。网关请求失败或返回无效概率时，当前 Agent 的打断处理回退到 LiveKit 原生 VAD，沿用配置的最短语音时长。回合检测异常时使用 `fallback_probability`。较长重叠上的「不是」会走普通轮次处理，以保留这段用户音频。
+重叠大约 0.3 秒后开始第一次判断，持续说话期间最多再判断两次，间隔 1 秒。如果上一次否定结果只覆盖了语音前缀，插件会在停声时按 VAD 标记的终点补判一次。确认抢话后立即按 LiveKit 配置处理；较长重叠上的否定结果会保留用户音频，交给普通轮次处理。
+
+每次打断预测的 `prediction_timeout` 覆盖本地 VAD 复检和网关请求。停声时仍在等待预测的，末尾补判共用剩余时间。超时、网关请求失败或概率无效时，当前 Agent 回退到 LiveKit 原生 VAD，沿用配置的最短语音时长。回合检测异常时使用 `fallback_probability`，`guarded=True` 时按最大静音等待处理。
+
+在本地控制提交的 realtime 会话里，`TurnDetector(guarded=True, background_vad=vad)` 会在 VAD 停声时补上缺失的预测。网关失败或超时走 LiveKit 的最大静音等待，用户接着说会取消旧判定。配合 `skip_reply_on_backchannel`，已确认的独立附和会跳过回复，即使音频边界不足以安全裁剪。配合 `preserve_backchannel_audio`，播报中的人声附和保留到下轮。
+
+`background_vad` 可传同一个 Silero VAD 实例。插件用独立的流复核完整片段，只有全段都明确缺少语音才跳过背景声；不确定或截断的片段继续话轮判断。对于整个播报期间均未检测到人声的可定位背景音，插件裁剪已处理区间的内部并保留首尾音频。可订阅 `detector.events.on("decision", callback)`，回调接收会话和 `TurnDecision`，含本地轮次 ID、动作、原因、停声后等待毫秒数和是否确认人声。由本轮触发的提交任务可以通过 `get_current_turn_id()` 读取相同的 ID。
 
 ### 检测日志
 
 控制台日志级别设为 INFO 可查看每次检测结果及回退。
 
-- `duplexjev turn` 记录每次 TD 预测的 `outcome`。成功时包含 `turn_class`、各选项概率 `probabilities`、结束概率 `probability` 和 `unlikely_threshold`。无音频、网关错误、超时和取消会记录对应的 `reason`。
-- `duplexjev interruption` 记录每次打断预测的 `request_number` 和 `outcome`，成功时包含 `answer`、`probability` 和 `is_interruption`。同一段重叠的最终处理由 `duplexjev interruption decision` 记录，包含抢话、附和、按普通回合继续、回退到 VAD 或未形成判定。两类日志可通过 `stream_id` 和 `overlap_started_at` 对照。
-- `DuplexJev overlap backchannel retained` 表示此次重叠附和实际走了保留音频的路径。`duplexjev interruption wait expired` 表示 EOU 等待到期，打断检测回退到原生 VAD，当前用户输入继续走回合检测。可用 `overlap_started_at` 对照该段重叠的判定。
+- `duplexjev turn` 显示话轮分类 `turn_class`、该类别的置信度 `confidence`，以及网关提供的推理耗时 `server_ms`。超时和网关错误会显示原因。
+- `duplexjev interruption decision` 显示每段重叠语音的最终结果、重叠时长和可用的打断概率。回退到 VAD 时会显示原因。
+- `DuplexJev overlap backchannel retained` 表示保留了重叠附和的音频。`duplexjev interruption wait expired` 表示等待打断判定超时，当前用户输入继续走话轮检测。
 
-预测日志在有上下文时可带 `agent_said` 或 `user_said` 的片段。同一段重叠的打断请求和日志共用开口时保存的助手文本。`user_said` 取最近一次转写，可能来自之前的用户回合。
+DEBUG 日志保留提示词、各选项概率、请求编号和上下文，可用 `stream_id` 和 `overlap_started_at` 对照打断过程。`user_said` 取最近一次转写，可能来自之前的用户回合。
 
 在 LiveKit worker 外使用时，可以通过 `TurnDetector(http_session=...)` 注入由调用方管理的 HTTP 客户端，或用 `livekit.agents.utils.http_context.open()` 在一组请求之间复用连接。
 
@@ -122,6 +128,8 @@ Aliyun 示例使用 `aliyun.QwenAudioRealtime(..., turn_detection=None)`，Omni 
 | `window_s` | `8.0` | 每次请求携带的当前用户轮音频长度 |
 | `prediction_timeout` | 试用 4 秒，自托管 1 秒 | LiveKit 等待预测的时间 |
 | `fallback_probability` | `1.0` | 网关失败时报告的结束概率 |
+| `question_text` | 内置英文问题 | 用户是否说完的判定文案 |
+| `lang` | `en` | 发给网关的语言代码，例如 `zh` |
 
 `InterruptionDetector`：
 
@@ -129,5 +137,7 @@ Aliyun 示例使用 `aliyun.QwenAudioRealtime(..., turn_detection=None)`，Omni 
 | --- | --- | --- |
 | `turn_detector` | 必填 | 提供网关地址和助手上一句 |
 | `threshold` | `0.5` | P(yes) 达到该值时判定为打断 |
+| `question_text` | 内置英文问题 | 用户是否正在打断的判定文案 |
+| `lang` | `en` | 发给网关的语言代码，例如 `zh` |
 
-升级时从构造调用中删除 `lang`、`extra_questions`、`readout` 和 `backchannel_threshold`。回合检测固定使用 `turn`，打断检测固定使用 `barge_in`。
+配置自定义文案时可同时传入 `question_text` 和 `lang`。例如用 `InterruptionDetector(turn, question_text="用户想打断助手还是只在附和？", lang="zh")`，再传给 `interruption_options(detector=...)`。回合检测保留 `turn` 的四种分类，打断检测保留 `barge_in` 的 yes/no 选项。
