@@ -9,9 +9,9 @@ import overlayDefault from '../src/images/pattern_landing.png'
 const capabilities = [
     ['stt', '语音识别'],
     ['tts', '语音合成'],
-    ['llm', '大模型'],
-    ['halfDuplex', '实时半双工语音'],
-    ['fullDuplex', '实时全双工语音'],
+    ['llm', '语言模型'],
+    ['realtimeAudio', '实时语音'],
+    ['realtimeAudioVideo', '实时音视频'],
     ['vad', '语音活动检测'],
     ['turnDetection', '回合检测'],
     ['interruptionDetection', '打断检测'],
@@ -24,13 +24,13 @@ const plugins: { name: string; href: string; accent: string; supports: Capabilit
         name: '火山引擎',
         href: '/plugins/volcengine',
         accent: 'violet',
-        supports: ['stt', 'tts', 'llm', 'fullDuplex'],
+        supports: ['stt', 'tts', 'llm', 'realtimeAudio', 'realtimeAudioVideo'],
     },
     {
         name: '阿里云',
         href: '/plugins/aliyun',
         accent: 'cyan',
-        supports: ['stt', 'tts', 'llm', 'halfDuplex', 'fullDuplex'],
+        supports: ['stt', 'tts', 'llm', 'realtimeAudio', 'realtimeAudioVideo'],
     },
     {
         name: 'Dify',

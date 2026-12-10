@@ -33,9 +33,9 @@
 
 ## 插件列表
 
-| 插件 | 语音识别 | 语音合成 | 大模型 | 实时半双工语音 | 实时全双工语音 | 语音活动检测 | 回合检测 | 打断检测 | 使用说明 |
+| 插件 | 语音识别 | 语音合成 | 语言模型 | 实时语音 | 实时音视频 | 语音活动检测 | 回合检测 | 打断检测 | 使用说明 |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| 火山引擎 | ✅ | ✅ | ✅ | ❎ | ✅ | ❎ | ❎ | ❎ | [点击这里](livekit-plugins/livekit-plugins-volcengine) |
+| 火山引擎 | ✅ | ✅ | ✅ | ✅ | ✅ | ❎ | ❎ | ❎ | [点击这里](livekit-plugins/livekit-plugins-volcengine) |
 | 阿里云 | ✅ | ✅ | ✅ | ✅ | ✅ | ❎ | ❎ | ❎ | [点击这里](livekit-plugins/livekit-plugins-aliyun) |
 | Dify | ❎ | ❎ | ✅ | ❎ | ❎ | ❎ | ❎ | ❎ | [点击这里](livekit-plugins/livekit-plugins-dify) |
 | FlashTTS | ❎ | ✅ | ❎ | ❎ | ❎ | ❎ | ❎ | ❎ | [点击这里](livekit-plugins/livekit-plugins-flashtts) |
