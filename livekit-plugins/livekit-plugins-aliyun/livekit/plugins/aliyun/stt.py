@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import List
 
@@ -21,6 +22,12 @@ from livekit.agents.types import (
 )
 
 from .log import logger
+
+
+_IMMEDIATE_VOCABULARY_MODELS = frozenset({
+    "qwen-audio-3.0-asr-flash-streaming",
+    "qwen-audio-3.1-asr-flash-streaming",
+})
 
 
 @dataclass
@@ -48,6 +55,8 @@ class STTOptions:
     # 设置是否开启文本逆归一化，默认关闭。
     inverse_text_normalization_enabled: bool = True
 
+    vocabulary: dict[str, int] | None = None
+
     def get_ws_url(self):
         return "wss://dashscope.aliyuncs.com/api-ws/v1/inference"
 
@@ -61,7 +70,28 @@ class STTOptions:
         return header
 
     def get_run_task_params(self, task_id: str):
-        params = {
+        parameters = {
+            "format": "pcm",
+            "sample_rate": self.sample_rate,
+            "max_sentence_silence": self.max_sentence_silence,
+            "heartbeat": True,
+            "language_hints": [self.language],
+        }
+        if self.model in _IMMEDIATE_VOCABULARY_MODELS:
+            if self.vocabulary_id is not None:
+                parameters["vocabulary_id"] = self.vocabulary_id
+            if self.vocabulary is not None:
+                parameters["vocabulary"] = self.vocabulary.copy()
+        else:
+            parameters.update(
+                vocabulary_id=self.vocabulary_id,
+                disfluency_removal_enabled=self.disfluency_removal_enabled,
+                semantic_punctuation_enabled=self.semantic_punctuation_enabled,
+                punctuation_prediction_enabled=self.punctuation_prediction_enabled,
+                inverse_text_normalization_enabled=self.inverse_text_normalization_enabled,
+            )
+
+        return {
             "header": {
                 "action": "run-task",
                 "task_id": task_id,
@@ -72,22 +102,10 @@ class STTOptions:
                 "task": "asr",
                 "function": "recognition",
                 "model": self.model,
-                "parameters": {
-                    "format": "pcm",
-                    "sample_rate": self.sample_rate,
-                    "vocabulary_id": self.vocabulary_id,
-                    "disfluency_removal_enabled": self.disfluency_removal_enabled,
-                    "semantic_punctuation_enabled": self.semantic_punctuation_enabled,
-                    "punctuation_prediction_enabled": self.punctuation_prediction_enabled,
-                    "inverse_text_normalization_enabled": self.inverse_text_normalization_enabled,
-                    "max_sentence_silence": self.max_sentence_silence,
-                    "heartbeat": True,
-                    "language_hints": [self.language],
-                },
+                "parameters": parameters,
                 "input": {},
             },
         }
-        return params
 
     def get_finish_task_params(self, task_id: str):
         params = {
@@ -121,9 +139,17 @@ class STT(stt.STT):
         punctuation_prediction_enabled: bool = True,
         inverse_text_normalization_enabled: bool = True,
         vocabulary_id: str | None = None,
+        vocabulary: Mapping[str, int] | None = None,
         workspace: str | None = None,
         http_session: aiohttp.ClientSession | None = None,
     ) -> None:
+        if vocabulary is not None and model not in _IMMEDIATE_VOCABULARY_MODELS:
+            supported = ", ".join(sorted(_IMMEDIATE_VOCABULARY_MODELS))
+            raise ValueError(
+                f"Immediate hotwords (vocabulary) are unsupported for {model!r}. "
+                f"Supported models: {supported}."
+            )
+
         super().__init__(
             capabilities=stt.STTCapabilities(
                 streaming=True, interim_results=interim_results
@@ -145,6 +171,7 @@ class STT(stt.STT):
             punctuation_prediction_enabled=punctuation_prediction_enabled,
             inverse_text_normalization_enabled=inverse_text_normalization_enabled,
             vocabulary_id=vocabulary_id,
+            vocabulary=dict(vocabulary) if vocabulary is not None else None,
             workspace=workspace,
         )
 
