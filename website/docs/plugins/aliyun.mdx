@@ -67,15 +67,28 @@ stt = aliyun.STT(
 | `punctuation_prediction_enabled` | `bool` | `True` | 是否启用标点预测。 |
 | `inverse_text_normalization_enabled` | `bool` | `True` | 是否启用文本逆归一化，将数字、日期等内容按更适合阅读的形式输出。 |
 | `vocabulary_id` | `str \| None` | `None` | 百炼热词表 ID。传入后会提高专有名词、产品名等热词的识别稳定性；不使用热词时保持为 `None`。 |
+| `vocabulary` | `Mapping[str, int] \| None` | `None` | 即时热词及其权重。支持 Qwen-Audio-ASR 3.0 和 3.1 Streaming，随每个识别任务提交。 |
 | `workspace` | `str \| None` | `None` | 百炼业务空间 ID。需要使用指定业务空间时传入。 |
 
 `api_key` 不需要写在构造参数中，插件会读取 `DASHSCOPE_API_KEY` 环境变量。热词表需要先在
 [百炼热词表服务](https://help.aliyun.com/zh/model-studio/custom-hot-words)
 中创建，再将返回的 ID 传给 `vocabulary_id`。
 
+使用即时热词时，可在创建 STT 时直接指定词语和权重。
+
+```python
+stt = aliyun.STT(
+    model="qwen-audio-3.1-asr-flash-streaming",
+    vocabulary={"祺元项目": 4, "洛柯": 5},
+)
+```
+
+支持的模型为 `qwen-audio-3.0-asr-flash-streaming` 和 `qwen-audio-3.1-asr-flash-streaming`。
+普通热词权重为 1–5，超级热词权重为 50。Qwen Streaming 的标点和文本规整由模型控制。
+地域、业务空间和词表限制见[百炼识别增强文档](https://www.alibabacloud.com/help/zh/model-studio/improve-asr-accuracy)。
+
 流式识别必须提供明确的 `language`，当前模式不支持用 `detect_language` 自动选择语言。
-构造函数仍接受 `detect_language` 和 `punctuate`，但当前流式实现不会使用这两个兼容参数；标点行为
-请通过 `semantic_punctuation_enabled`、`punctuation_prediction_enabled` 等参数控制。
+构造函数仍接受 `detect_language` 和 `punctuate`，但当前流式实现不会使用这两个兼容参数。对于 Paraformer，标点行为可通过 `semantic_punctuation_enabled`、`punctuation_prediction_enabled` 等参数控制。
 
 ## TTS {id="tts"}
 
