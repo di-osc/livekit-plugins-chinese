@@ -1030,14 +1030,25 @@ class RealtimeSession(
         Args:
             chat_ctx (llm.ChatContext): Desired complete context. The adapter
                 computes deletions, insertions, and replacements, then queues
-                matching ``conversation.item.*`` events in order. Empty
+                matching ``conversation.item.*`` events in order. New empty
                 messages, handoff items, and config-update items are excluded.
         """
-        new_ctx = chat_ctx.copy(
-            exclude_empty_message=True,
-            exclude_handoff=True,
-            exclude_config_update=True,
-        )
+        # Qwen already holds the user's audio while the local transcript is
+        # empty. Dropping that ID when a tool finishes first would delete the
+        # user turn on the server just before the follow-up response.create.
+        pending_user_ids = {
+            item.id
+            for item in self._chat_ctx.items
+            if item.type == "message" and item.role == "user" and not item.content
+        }
+        new_ctx = chat_ctx.copy(exclude_handoff=True, exclude_config_update=True)
+        new_ctx.items = [
+            item
+            for item in new_ctx.items
+            if item.type != "message"
+            or item.content
+            or (item.role == "user" and item.id in pending_user_ids)
+        ]
         diff = llm.utils.compute_chat_ctx_diff(self._chat_ctx, new_ctx)
 
         # LiveKit represents replacements as (previous_item_id, item_id) pairs.

@@ -416,6 +416,125 @@ def test_replay_skips_empty_transcript_assistant_items() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("model_type", [QwenAudioRealtime, QwenOmniRealtime])
+@pytest.mark.parametrize("transcript_first", [False, True])
+async def test_tool_reply_keeps_remote_user_audio(
+    model_type: type[QwenAudioRealtime] | type[QwenOmniRealtime],
+    transcript_first: bool,
+) -> None:
+    ws = _FakeWebSocket()
+    model = model_type(api_key="test", http_session=_FakeHTTPSession(ws))  # type: ignore[arg-type]
+    session = model.session()
+
+    async def transcribe() -> None:
+        await _qwen_event(
+            ws,
+            "conversation.item.input_audio_transcription.completed",
+            item_id="question",
+            transcript="现在几点？",
+        )
+
+    try:
+        await _initialize_qwen_session(ws, session)
+        await _qwen_event(ws, "input_audio_buffer.committed", item_id="question")
+        await _qwen_event(
+            ws,
+            "conversation.item.created",
+            item={
+                "id": "question",
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_audio", "transcript": None}],
+            },
+        )
+        if transcript_first:
+            await transcribe()
+        await _qwen_event(ws, "response.created", response={"id": "tool-turn"})
+        await _qwen_event(
+            ws,
+            "conversation.item.created",
+            item={
+                "id": "clock",
+                "type": "function_call",
+                "call_id": "call",
+                "name": "get_time",
+                "arguments": "{}",
+            },
+        )
+        await _qwen_event(
+            ws, "response.done", response={"id": "tool-turn", "status": "completed"}
+        )
+        await _wait_until(lambda: session.chat_ctx.get_by_id("clock") is not None)
+
+        # LiveKit copies the realtime context and appends the tool result.
+        ctx = session.chat_ctx.copy()
+        ctx.items.append(
+            llm.FunctionCallOutput(call_id="call", output="10:30", is_error=False)
+        )
+        await session.update_chat_ctx(ctx)
+        reply = session.generate_reply()
+        await _wait_until(lambda: _sent_event_types(ws)[-1] == "response.create")
+        await _qwen_event(ws, "response.created", response={"id": "reply"})
+        await asyncio.wait_for(reply, timeout=1)
+        await _qwen_event(
+            ws, "response.done", response={"id": "reply", "status": "completed"}
+        )
+
+        events = _sent_event_details(ws)
+        assert [event["type"] for event in events] == [
+            "conversation.item.create",
+            "response.create",
+        ]
+        assert events[0]["item"]["type"] == "function_call_output"
+        assert events[0]["item"]["call_id"] == "call"
+        assert events[0]["previous_item_id"] == "clock"
+        question = session.chat_ctx.get_by_id("question")
+        assert isinstance(question, llm.ChatMessage)
+        if not transcript_first:
+            assert question.content == []
+            assert all(
+                event["item"]["id"] != question.id
+                for event in session._create_chat_ctx_events()
+            )
+            await transcribe()
+            await _wait_until(lambda: bool(question.content))
+        assert question.content == ["现在几点？"]
+    finally:
+        await session.aclose()
+        await model.aclose()
+
+
+@pytest.mark.asyncio
+async def test_only_existing_empty_user_items_survive_context_sync() -> None:
+    model, session, sent = await _open_session()
+    try:
+        session._handle_server_event(
+            {
+                "type": "conversation.item.created",
+                "item": {
+                    "id": "pending",
+                    "type": "message",
+                    "role": "user",
+                    "content": [],
+                },
+            }
+        )
+        ctx = session.chat_ctx.copy()
+        ctx.add_message(role="user", content=[])
+        ctx.add_message(role="assistant", content=[])
+        await session.update_chat_ctx(ctx)
+        assert [item.id for item in session.chat_ctx.items] == ["pending"]
+        assert sent == []
+
+        await session.update_chat_ctx(llm.ChatContext.empty())
+        assert sent == [{"type": "conversation.item.delete", "item_id": "pending"}]
+        assert not session.chat_ctx.items
+    finally:
+        await session.aclose()
+        await model.aclose()
+
+
+@pytest.mark.asyncio
 async def test_chat_context_replaces_changed_ids_before_creating_successors() -> None:
     ws = _FakeWebSocket()
     model = QwenAudioRealtime(api_key="test", http_session=_FakeHTTPSession(ws))  # type: ignore[arg-type]
