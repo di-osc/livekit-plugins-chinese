@@ -11,12 +11,44 @@ from livekit.agents.voice.agent_activity import AgentActivity
 
 from livekit.plugins import volcengine
 from livekit.plugins.volcengine.realtime import (
+    _AudioPacer,
     _RealtimeOptions,
     _completed_transcript,
     _estimate_realtime_cost_cny,
     _parse_realtime_usage,
     RealtimeSession,
 )
+
+
+def test_audio_pacer_recovers_jitter_and_write_stalls_without_bursts():
+    pacer = _AudioPacer()
+    now = 0.0
+    previous = -1.0
+    # Seven minutes of 100 ms input batches, each split into five 20 ms frames.
+    for index in range(21_000):
+        if index % 5 == 0:
+            now = max(now, index * 0.02)
+            for _ in range(5):
+                pacer.enqueue(now, 0.02)
+        now += pacer.delay(now, 0.02)
+        if index % 20 == 0:
+            now += 0.005
+        if index == 5000:
+            now += 0.25
+        assert now - previous >= 0.015 - 1e-8
+        if index == 8000:
+            now += 0.12  # Blocked WebSocket write.
+        pacer.written(now, 0.02)
+        previous = now
+        if (index + 1) % 3000 == 0:
+            assert now == pytest.approx(index * 0.02, abs=0.005)
+
+    now += 5
+    pacer.enqueue(now, 0.02)
+    pacer.enqueue(now, 0.02)
+    assert pacer.delay(now, 0.02) == 0
+    pacer.written(now, 0.02)
+    assert pacer.delay(now, 0.02) == pytest.approx(0.02)
 
 
 def test_volcengine_realtime_uses_duplex_v3_endpoint() -> None:
@@ -78,7 +110,9 @@ def test_volcengine_realtime_session_config_is_v3_duplex() -> None:
 def test_volcengine_realtime_model_exports() -> None:
     assert {"SeedDuplex", "SeedRealtime", "RealtimeModel"} <= set(volcengine.__all__)
     with pytest.warns(DeprecationWarning, match="SeedDuplex"):
-        model = volcengine.RealtimeModel(api_key="api-key", model="SC", max_session_duration=10.0)
+        model = volcengine.RealtimeModel(
+            api_key="api-key", model="SC", max_session_duration=10.0
+        )
     assert isinstance(model, volcengine.SeedDuplex)
     assert model.model == "1.2.6.1"
     assert model.update_options(max_session_duration=30.0) is None

@@ -8,7 +8,7 @@ import aiohttp
 import av
 import pytest
 from livekit import rtc
-from livekit.agents import Agent, AgentSession, function_tool
+from livekit.agents import Agent, AgentSession, function_tool, llm
 from livekit.agents.voice.io import AudioOutput, AudioOutputCapabilities
 from livekit.plugins import volcengine
 
@@ -92,6 +92,103 @@ def test_seed_realtime_requires_new_api_key(monkeypatch):
     monkeypatch.setenv("VOLCENGINE_REALTIME_ACCESS_TOKEN", "legacy-token")
     with pytest.raises(ValueError, match="VOLCENGINE_REALTIME_API_KEY"):
         volcengine.SeedRealtime()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model_type", [volcengine.SeedDuplex, volcengine.SeedRealtime])
+async def test_realtime_assistant_history_preserves_complete_pairs(model_type):
+    provider = Provider()
+    model = model_type(api_key="test", http_session=provider.http)
+    session = model.session()
+    history = llm.ChatContext.empty()
+    roles = ["assistant", "user", "assistant", "assistant"]
+    for i, role in enumerate(roles):
+        history.add_message(role=role, content=str(i))
+    try:
+        initial = await provider.expect("session.create")
+        assert "tools" not in initial["session"]
+        await session.update_chat_ctx(history)
+        packet = await provider.expect("conversation.item.create")
+        items = packet["items"]
+        if model_type is volcengine.SeedDuplex:
+            assert [i["role"] for i in items] == ["user", "assistant"] * 3
+            for index in (0, 4):
+                assert items[index]["content"] == [{"type": "input_text", "text": ""}]
+            items = [items[i] for i in (1, 2, 3, 5)]
+        assert [i["id"] for i in items] == [i.id for i in history.items]
+        assert [i["role"] for i in items] == roles
+        assert [i["content"][0]["text"] for i in items] == ["0", "1", "2", "3"]
+        assert session._current_generation is None
+        assert provider.events_sent == ["session.create", "conversation.item.create"]
+    finally:
+        await session.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first", ["text", "audio", "tool"])
+async def test_duplex_late_events_cannot_end_a_replacement(first):
+    provider = Provider()
+    model = volcengine.SeedDuplex(api_key="test", http_session=provider.http)
+    session = model.session()
+    generations = asyncio.Queue()
+    metrics = asyncio.Queue()
+    session.on("generation_created", generations.put_nowait)
+    session.on("metrics_collected", metrics.put_nowait)
+    try:
+        await provider.expect("session.create")
+        provider.emit("response.output_text.delta", response_id="a", delta="Old")
+        provider.emit("response.output_audio.delta", response_id="a", delta="AQI=")
+        provider.emit(
+            "conversation.item.input_audio_transcription.started", item_id="q"
+        )
+        provider.emit(
+            "conversation.item.input_audio_transcription.completed",
+            item_id="q",
+            transcript="Next",
+        )
+        if first == "tool":
+            provider.emit(
+                "response.function_call_arguments.done",
+                response_id="b",
+                items=[{"call_id": "new", "name": "lookup", "arguments": "{}"}],
+            )
+        elif first == "audio":
+            provider.emit("response.output_audio.delta", response_id="b", delta="AwQ=")
+        else:
+            provider.emit("response.output_text.delta", response_id="b", delta="New")
+
+        provider.emit("response.output_text.delta", response_id="a", delta="stale")
+        provider.emit("response.output_audio.delta", response_id="a", delta="AQI=")
+        provider.emit(
+            "response.function_call_arguments.done",
+            response_id="a",
+            items=[{"call_id": "stale", "name": "lookup", "arguments": "{}"}],
+        )
+        provider.emit("response.output_audio.done", response_id="a")
+        provider.emit("response.canceled", response_id="a")
+        provider.emit(
+            "response.done", response={"id": "a", "usage": {"input_tokens": 7}}
+        )
+        if first != "text":
+            provider.emit("response.output_text.delta", response_id="b", delta="New")
+        if first != "audio":
+            provider.emit("response.output_audio.delta", response_id="b", delta="AwQ=")
+        provider.emit("response.done", response_id="b", usage={"input_tokens": 11})
+
+        old = await asyncio.wait_for(metrics.get(), 1)
+        new = await asyncio.wait_for(metrics.get(), 1)
+        assert (old.request_id, new.request_id) == ("a", "b")
+        assert session.usage.input_tokens == 18
+        assert generations.qsize() == 2
+        for text, pcm in (("Old", b"\x01\x02"), ("New", b"\x03\x04")):
+            generation = generations.get_nowait()
+            [message] = [m async for m in generation.message_stream]
+            assert [t async for t in message.text_stream] == [text]
+            assert [bytes(f.data) async for f in message.audio_stream] == [pcm]
+            calls = [c.call_id async for c in generation.function_stream]
+            assert calls == (["new"] if text == "New" and first == "tool" else [])
+    finally:
+        await session.aclose()
 
 
 @pytest.mark.asyncio
