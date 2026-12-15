@@ -25,7 +25,8 @@ from .log import logger
 
 
 class _TTSOptions(BaseModel):
-    app_id: str
+    api_key: str | None = Field(default=None, repr=False)
+    app_id: str | None = None
     access_token: str | None = None
     resource_id: str | None = None
     voice: str = "zh_female_xiaohe_uranus_bigtts"
@@ -60,20 +61,26 @@ class _TTSOptions(BaseModel):
         }
 
     def get_http_header(self, reqid: str | None = None) -> dict[str, str]:
-        if self.access_token is None:
-            self.access_token = os.getenv("VOLCENGINE_TTS_ACCESS_TOKEN")
-            if self.access_token is None:
-                raise ValueError("VOLCENGINE_TTS_ACCESS_TOKEN is not set")
         resource_id = self.resource_id or os.getenv(
             "VOLCENGINE_TTS_RESOURCE_ID", "seed-tts-2.0"
         )
         headers = {
             "Content-Type": "application/json",
-            "X-Api-App-Id": self.app_id,
-            "X-Api-App-Key": self.app_id,
-            "X-Api-Access-Key": self.access_token,
             "X-Api-Resource-Id": resource_id,
         }
+        api_key = (self.api_key or os.getenv("VOLCENGINE_TTS_API_KEY") or "").strip()
+        if api_key:
+            headers["X-Api-Key"] = api_key
+        else:
+            token = self.access_token or os.getenv("VOLCENGINE_TTS_ACCESS_TOKEN")
+            if not self.app_id or not token:
+                raise ValueError(
+                    "Set api_key or VOLCENGINE_TTS_API_KEY, or provide both "
+                    "app_id and access_token (VOLCENGINE_TTS_ACCESS_TOKEN) for legacy auth"
+                )
+            headers["X-Api-App-Id"] = self.app_id
+            headers["X-Api-App-Key"] = self.app_id
+            headers["X-Api-Access-Key"] = token
         if reqid is not None:
             headers["X-Api-Request-Id"] = reqid
         return headers
@@ -82,7 +89,7 @@ class _TTSOptions(BaseModel):
 class TTS(tts.TTS):
     def __init__(
         self,
-        app_id: str,
+        app_id: str | None = None,
         access_token: str | None = None,
         resource_id: str | None = None,
         voice: str = "zh_female_xiaohe_uranus_bigtts",
@@ -91,11 +98,15 @@ class TTS(tts.TTS):
         pitch: float = 1.0,
         sample_rate: Literal[24000, 16000, 8000] = 16000,
         http_session: aiohttp.ClientSession | None = None,
+        *,
+        api_key: str | None = None,
     ):
         """VolcEngine TTS
 
         Args:
-            app_id (str): the app id of the tts, you can get it from the console.
+            api_key: Doubao Speech API key. Defaults to VOLCENGINE_TTS_API_KEY.
+                Takes precedence over legacy credentials.
+            app_id: Application ID for legacy access token authentication.
             access_token (str | None, optional): the access token of the tts, if not provided, the value of the environment variable VOLCENGINE_TTS_ACCESS_TOKEN will be used. Defaults to None.
             resource_id (str | None, optional): VolcEngine TTS resource id. Use `seed-tts-2.0` for Doubao TTS 2.0 voices, `seed-tts-1.0` / `seed-tts-1.0-concurr` for Doubao TTS 1.0 voices, `seed-icl-2.0` for voice cloning 2.0, and `seed-icl-1.0` / `seed-icl-1.0-concurr` for voice cloning 1.0. Defaults to None.
             voice (str, optional): the voice id used by the tts request. Defaults to `zh_female_xiaohe_uranus_bigtts`.
@@ -109,6 +120,7 @@ class TTS(tts.TTS):
             num_channels=1,
         )
         self._opts = _TTSOptions(
+            api_key=api_key,
             app_id=app_id,
             access_token=access_token,
             resource_id=resource_id,

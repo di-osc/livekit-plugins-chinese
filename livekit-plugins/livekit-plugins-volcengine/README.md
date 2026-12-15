@@ -2,6 +2,9 @@
 
 面向 LiveKit Agents 的火山引擎插件，支持豆包语音识别与语音合成、方舟大语言模型以及端到端实时语音和音视频对话。
 
+独立语音合成使用 `volcengine.TTS()`，请设置 `VOLCENGINE_TTS_API_KEY` 或传入 `api_key`。
+未设置 API Key 时，仍可使用旧版 `app_id` 和 `access_token`。
+
 使用 `volcengine.SeedDuplex()` 接入豆包实时语音模型 3.0，模型编号为 `1.2.6.1`。
 可通过 `SeedDuplex(audit_response="咱们换个话题吧。")` 自定义用户请求命中火山安全审核时的回复。
 从旧的 `volcengine.RealtimeModel()` 迁移时，请使用 `volcengine.SeedDuplex()` 并移除

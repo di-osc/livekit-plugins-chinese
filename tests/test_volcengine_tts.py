@@ -61,13 +61,41 @@ def test_volcengine_tts_uses_v3_endpoint() -> None:
     assert opts.get_http_url() == "https://openspeech.bytedance.com/api/v3/tts/unidirectional"
 
 
-def test_volcengine_tts_http_header_uses_v3_auth() -> None:
+def test_volcengine_tts_api_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("VOLCENGINE_TTS_API_KEY", "env-key")
+    monkeypatch.setenv("VOLCENGINE_TTS_RESOURCE_ID", "seed-icl-2.0")
+    tts = TTS(api_key="explicit-key")
+    assert tts._opts.get_http_header("request-id") == {
+        "Content-Type": "application/json",
+        "X-Api-Key": "explicit-key",
+        "X-Api-Resource-Id": "seed-icl-2.0",
+        "X-Api-Request-Id": "request-id",
+    }
+    assert TTS()._opts.get_http_header()["X-Api-Key"] == "env-key"
+    headers = TTS("app", "token")._opts.get_http_header()
+    assert headers["X-Api-Key"] == "env-key"
+    assert not {"X-Api-App-Id", "X-Api-App-Key", "X-Api-Access-Key"} & headers.keys()
+
+
+def test_volcengine_tts_legacy_env_token(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("VOLCENGINE_TTS_API_KEY", "")
+    monkeypatch.setenv("VOLCENGINE_TTS_ACCESS_TOKEN", "token")
+    headers = TTS("app")._opts.get_http_header()
+    assert headers["X-Api-Access-Key"] == "token"
+    with pytest.raises(ValueError, match="VOLCENGINE_TTS_API_KEY"):
+        TTS()._opts.get_http_header()
+
+
+def test_volcengine_tts_legacy_auth(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("VOLCENGINE_TTS_API_KEY", raising=False)
     headers = _TTSOptions(
         app_id="app",
         access_token="token",
         resource_id="seed-tts-2.0",
     ).get_http_header(reqid="request-id")
 
+    assert "X-Api-Key" not in headers
+    assert headers["X-Api-App-Id"] == "app"
     assert headers["X-Api-App-Key"] == "app"
     assert headers["X-Api-Access-Key"] == "token"
     assert headers["X-Api-Resource-Id"] == "seed-tts-2.0"
@@ -96,7 +124,8 @@ def test_volcengine_tts_defaults_to_v3_bigtts_voice() -> None:
     assert opts.voice == "zh_female_xiaohe_uranus_bigtts"
 
 
-def test_volcengine_tts_defaults_to_test_resource() -> None:
+def test_volcengine_tts_defaults_to_test_resource(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("VOLCENGINE_TTS_RESOURCE_ID", raising=False)
     headers = _TTSOptions(app_id="app", access_token="token").get_http_header()
 
     assert headers["X-Api-Resource-Id"] == "seed-tts-2.0"

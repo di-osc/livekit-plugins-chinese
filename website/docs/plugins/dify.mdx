@@ -66,7 +66,7 @@ from livekit.plugins import dify, volcengine
 session = AgentSession(
     stt=volcengine.STT(),
     llm=dify.LLM(user="customer-42"),
-    tts=volcengine.TTS(app_id="your-tts-app-id"),
+    tts=volcengine.TTS(),
 )
 ```
 
