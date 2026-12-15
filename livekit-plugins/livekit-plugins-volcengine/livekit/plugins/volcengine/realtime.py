@@ -9,6 +9,7 @@ import time
 import uuid
 import warnings
 import weakref
+from collections import deque
 from collections.abc import AsyncIterable, AsyncIterator, Callable, Iterator
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal
@@ -33,7 +34,6 @@ if TYPE_CHECKING:
 
 
 _SEED_DUPLEX_MODEL = "1.2.6.1"
-_AUDIO_PACING_JITTER_S = 0.001
 _PLAYOUT_FRAME_S = 0.02
 _PLAYOUT_LEAD_S = 0.06
 _TOKENS_PER_MILLION = 1_000_000
@@ -232,6 +232,36 @@ class _RealtimeOptions(_SeedOptions):
 
 
 @dataclass
+class _AudioPacer:
+    """Follow the PCM timeline without bursting after a blocked write."""
+
+    pending: int = 0
+    due: float = 0.0
+    last_write: float | None = None
+
+    def enqueue(self, now: float, duration: float) -> None:
+        # A real pause in input starts a new timeline. A blocked sender with
+        # frames still pending must keep the old one to work off its backlog.
+        if not self.pending and (
+            self.last_write is None or now - self.last_write > 2 * duration
+        ):
+            self.due = now
+        self.pending += 1
+
+    def delay(self, now: float, duration: float) -> float:
+        # Recover at most 5 ms per 20 ms packet, even after a slow handshake.
+        target = self.due
+        if self.last_write is not None:
+            target = max(target, self.last_write + duration * 0.75)
+        return max(0.0, target - now)
+
+    def written(self, now: float, duration: float) -> None:
+        self.last_write = now
+        self.due += duration
+        self.pending -= 1
+
+
+@dataclass
 class _MessageGeneration:
     message_id: str
     text_ch: utils.aio.Chan[str]
@@ -244,6 +274,24 @@ class _MessageGeneration:
         while not self.audio_ch.empty():
             self.audio_ch.recv_nowait()
         self.audio_ch.close()
+
+
+@dataclass(frozen=True)
+class _ReplyIds:
+    response: str | None = None
+    question: str | None = None
+
+    def matches(self, other: _ReplyIds) -> bool:
+        # One question can have multiple responses, e.g. after a tool call.
+        return bool(
+            (self.response and self.response == other.response)
+            or (self.question and self.question == other.question)
+        )
+
+    def comparable(self, other: _ReplyIds) -> bool:
+        return bool(
+            (self.response and other.response) or (self.question and other.question)
+        )
 
 
 @dataclass
@@ -522,6 +570,7 @@ class RealtimeSession(llm.RealtimeSession):
         self._opts = replace(realtime_model._opts)
         self._tools = llm.ToolContext.empty()
         self._msg_ch = utils.aio.Chan[rtc.AudioFrame | dict]()
+        self._audio_pacer = _AudioPacer()
         self._input_resampler: rtc.AudioResampler | None = None
         self.session_id = str(uuid.uuid4())
 
@@ -534,8 +583,10 @@ class RealtimeSession(llm.RealtimeSession):
         self._ended_during_audio: SpeechHandle | None = None
         self._speech_at_asr_start: SpeechHandle | None = None
         self._locally_interrupted_speech: SpeechHandle | None = None
-        self._audio_question_id: str | None = None
-        self._audio_response_id: str | None = None
+        self._message_at_asr_start: str | None = None
+        self._reply = _ReplyIds()
+        self._audio_reply = _ReplyIds()
+        self._replaced: deque[_ReplyIds] = deque(maxlen=8)
         self._remote_chat_ctx = llm.remote_chat_context.RemoteChatContext()
         self._chat_ctx = llm.ChatContext.empty()
 
@@ -559,6 +610,8 @@ class RealtimeSession(llm.RealtimeSession):
     def send_event(self, event: rtc.AudioFrame | dict) -> None:
         with contextlib.suppress(utils.aio.channel.ChanClosed):
             self._msg_ch.send_nowait(event)
+            if isinstance(event, rtc.AudioFrame):
+                self._audio_pacer.enqueue(time.monotonic(), event.duration)
 
     @property
     def usage(self) -> RealtimeUsage:
@@ -620,6 +673,12 @@ class RealtimeSession(llm.RealtimeSession):
             await self._write_event(ws_conn, event)
 
         opts = self._opts
+        # SeedDuplex can start the first turn before it applies session.update.
+        tools = (
+            self._tools.parse_function_tools("openai.responses")
+            if isinstance(self._realtime_model, SeedDuplex)
+            else []
+        )
         await send(
             {
                 "type": "session.create",
@@ -628,6 +687,7 @@ class RealtimeSession(llm.RealtimeSession):
                     "id": self.session_id,
                     "model": self._realtime_model.model,
                     "instructions": opts.system_role or "",
+                    **({"tools": tools} if tools else {}),
                     "audio": {
                         "input": {"format": {"type": "pcm", "rate": 16000}},
                         "output": {
@@ -751,8 +811,6 @@ class RealtimeSession(llm.RealtimeSession):
                     self._handle_response_event(kind, event)
 
         async def send_task() -> None:
-            loop = asyncio.get_running_loop()
-            next_audio_at = loop.time()
             async for item in self._msg_ch:
                 if not isinstance(item, rtc.AudioFrame):
                     await send(item)
@@ -760,23 +818,18 @@ class RealtimeSession(llm.RealtimeSession):
                 if self._msg_ch.closed:
                     continue
 
-                delay = next_audio_at - loop.time()
+                delay = self._audio_pacer.delay(time.monotonic(), item.duration)
                 if delay > 0:
                     await asyncio.sleep(delay)
                     if self._msg_ch.closed:
                         continue
-                # Keep the cadence after minor timer jitter, without catching up
-                # in a burst after a slow handshake, writer, or event loop.
-                next_audio_at = (
-                    max(next_audio_at, loop.time() - _AUDIO_PACING_JITTER_S)
-                    + item.duration
-                )
                 await send(
                     {
                         "type": "input_audio_buffer.append",
                         "audio": base64.b64encode(item.data.tobytes()).decode("ascii"),
                     }
                 )
+                self._audio_pacer.written(time.monotonic(), item.duration)
             if self._close_ack_timeout is not None:
                 with contextlib.suppress(asyncio.TimeoutError):
                     await asyncio.wait_for(
@@ -792,6 +845,9 @@ class RealtimeSession(llm.RealtimeSession):
             await utils.aio.cancel_and_wait(*tasks)
 
     def _on_input_speech_started(self) -> None:
+        self._message_at_asr_start = (
+            self._current_item.message_id if self._current_item else None
+        )
         interrupted = self._ended_during_audio
         self._ended_during_audio = None
         self._interrupt_local_playout(interrupted, reason="input_speech_started")
@@ -800,37 +856,103 @@ class RealtimeSession(llm.RealtimeSession):
             speech if speech and not speech.interrupted else None
         )
 
+    def _replace_duplex_reply(self, *, canceled: bool = False) -> None:
+        generation = self._current_generation
+        if generation is None:
+            return
+        # Finish the transcript before interrupting its audio. Otherwise a
+        # new delta can reach a synchronizer already closed by the interrupt.
+        self._close_generation(discard_audio=canceled or not generation.received_audio)
+        if generation.received_audio:
+            return  # Keep playing until the first audio of the replacement.
+        speech = self._speech_at_asr_start
+        if speech is not None and speech is self._realtime_model._current_speech:
+            reason = "response_canceled" if canceled else "new_reply"
+            self._interrupt_local_playout(speech, reason=reason)
+            self._speech_at_asr_start = None
+
     def _accept_response_data(self, kind: str, event: dict[str, Any]) -> bool:
-        if (
-            kind != "response.output_audio.delta"
-            or not event.get("delta")
-            or not self._realtime_model.capabilities.audio_output
+        if not kind.startswith("response."):
+            return True
+
+        ids = _ReplyIds(
+            event.get("response_id") or (event.get("response") or {}).get("id"),
+            event.get("question_id"),
+        )
+        same_reply = self._reply.matches(ids)
+        # Audio can finish before the usage or cancellation for that reply
+        # arrives. Never end an identifiable, different generation with it.
+        terminal = kind in {
+            "response.done",
+            "response.output_audio.done",
+            "response.canceled",
+        }
+        if not same_reply and (
+            (terminal and self._reply.comparable(ids))
+            or any(old.matches(ids) for old in self._replaced)
+        ):
+            if kind == "response.done":
+                # Late billing belongs to the old reply, not the active stream.
+                self._report_usage(event, generation=None)
+            return False
+
+        previous = (
+            self._current_item is not None
+            and self._current_item.message_id == self._message_at_asr_start
+        )
+        if previous and kind == "response.canceled":
+            if self._reply.response or self._reply.question:
+                self._replaced.append(self._reply)
+            self._replace_duplex_reply(canceled=True)
+            return False
+
+        audio = kind == "response.output_audio.delta"
+        if audio and not self._realtime_model.capabilities.audio_output:
+            return True
+        if kind == "response.function_call_arguments.done":
+            if not event.get("items"):
+                return True
+        elif not (audio or kind == "response.output_text.delta") or not event.get(
+            "delta"
         ):
             return True
 
-        # ASR alone can be a backchannel. Wait until a different reply starts
-        # sending playable audio, even if the old generation already finished.
-        question_id = event.get("question_id")
-        response_id = event.get("response_id")
-        continuing_audio = (
-            self._current_generation and self._current_generation.received_audio
+        # Route the first text, tool or audio packet before writing any of it
+        # to LiveKit. ASR alone may just be a backchannel.
+        generation = self._current_generation
+        speech = self._speech_at_asr_start
+        if previous and generation is not None and not same_reply:
+            if self._reply.comparable(ids):
+                self._replaced.append(self._reply)
+                self._replace_duplex_reply()
+            elif (
+                not generation.received_audio
+                and speech is not None
+                and speech is self._realtime_model._current_speech
+            ):
+                # No comparable IDs. Protect an unheard reply only if this
+                # is the very handle that the next audio would interrupt.
+                self._replace_duplex_reply()
+
+        self._reply = _ReplyIds(
+            ids.response or self._reply.response, ids.question or self._reply.question
         )
-        if continuing_audio:
-            self._audio_question_id = question_id or self._audio_question_id
-            self._audio_response_id = response_id or self._audio_response_id
+        if not audio:
             return True
 
-        speech = self._speech_at_asr_start
-        same_reply = (question_id and question_id == self._audio_question_id) or (
-            response_id and response_id == self._audio_response_id
+        continuing = (
+            self._current_generation and self._current_generation.received_audio
         )
-        if not same_reply:
+        if not (
+            continuing
+            or (previous and same_reply)
+            or self._reply.matches(self._audio_reply)
+        ):
+            speech = self._speech_at_asr_start
             self._speech_at_asr_start = None
             if speech is not None and speech is self._realtime_model._current_speech:
                 self._interrupt_local_playout(speech, reason="new_reply_audio")
-
-        self._audio_question_id = question_id
-        self._audio_response_id = response_id
+        self._audio_reply = self._reply
         return True
 
     def _on_function_calls(self, event: dict[str, Any]) -> None:
@@ -853,6 +975,7 @@ class RealtimeSession(llm.RealtimeSession):
             self._close_generation(discard_audio=True)
         elif kind == "conversation.item.input_audio_transcription.failed":
             self._speech_at_asr_start = None
+            self._message_at_asr_start = None
         elif kind == "response.done":
             if self._current_generation and self._current_generation.received_audio:
                 # SeedDuplex can end a response abruptly before reporting the next ASR start.
@@ -964,6 +1087,12 @@ class RealtimeSession(llm.RealtimeSession):
             playing[1].discard_audio()
 
     def _handle_response_done(self, event: dict[str, Any]) -> None:
+        self._report_usage(event, self._current_generation)
+        self._close_generation()
+
+    def _report_usage(
+        self, event: dict[str, Any], generation: _ResponseGeneration | None
+    ) -> None:
         response = event.get("response") or event
         usage = _parse_realtime_usage(response.get("usage") or event.get("usage") or {})
         response_id = str(
@@ -971,7 +1100,6 @@ class RealtimeSession(llm.RealtimeSession):
             or event.get("response_id")
             or utils.shortuuid("response_")
         )
-        generation = self._current_generation
         created = generation._created_timestamp if generation else time.time()
         duration = max(time.time() - created, 1e-6)
         self._usage = RealtimeUsage(
@@ -1012,7 +1140,7 @@ class RealtimeSession(llm.RealtimeSession):
                 input_tokens=usage.input_tokens,
                 output_tokens=usage.output_tokens,
                 total_tokens=usage.total_tokens,
-                tokens_per_second=usage.output_tokens / duration,
+                tokens_per_second=usage.output_tokens / duration if duration else 0.0,
                 input_token_details=RealtimeModelMetrics.InputTokenDetails(
                     text_tokens=usage.input_text_tokens,
                     audio_tokens=usage.input_audio_tokens,
@@ -1029,7 +1157,6 @@ class RealtimeSession(llm.RealtimeSession):
                 ),
             ),
         )
-        self._close_generation()
 
     def _release_tool_playout(self, call_id: str) -> bool:
         generation = self._current_generation
@@ -1040,6 +1167,7 @@ class RealtimeSession(llm.RealtimeSession):
         return True
 
     def _close_generation(self, *, discard_audio: bool = False) -> None:
+        self._reply = _ReplyIds()
         if self._current_item is not None:
             self._current_item.text_ch.close()
             if discard_audio:
@@ -1120,6 +1248,21 @@ class RealtimeSession(llm.RealtimeSession):
             text = " ".join(part for part in item.content if isinstance(part, str))
             if text:
                 item_id = str(item.id or utils.shortuuid("item_"))
+                if (
+                    role == "assistant"
+                    and (not items or items[-1]["role"] != "user")
+                    and isinstance(self._realtime_model, SeedDuplex)
+                ):
+                    # SeedDuplex ignores standalone assistant history. Pair a
+                    # locally spoken line on the wire only, never in chat_ctx.
+                    items.append(
+                        {
+                            "id": utils.shortuuid("item_"),
+                            "type": "message",
+                            "role": "user",
+                            "content": [{"type": "input_text", "text": ""}],
+                        }
+                    )
                 items.append(
                     {
                         "id": item_id,

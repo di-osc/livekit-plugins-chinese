@@ -8,6 +8,7 @@ import pytest
 from livekit import rtc
 from livekit.agents import Agent, AgentSession, RunContext, function_tool, llm
 from livekit.agents.voice import SpeechHandle, io
+from livekit.agents.voice.transcription import TranscriptSynchronizer
 from livekit.plugins import volcengine
 from livekit.plugins.volcengine.realtime import RealtimeSession
 
@@ -17,6 +18,7 @@ class Provider:
         self.events = asyncio.Queue()
         self.sent = []
         self.tool_results = asyncio.Queue()
+        self.sessions = []
 
     def emit(self, kind, **fields):
         self.events.put_nowait({"type": kind, **fields})
@@ -25,6 +27,8 @@ class Provider:
         event = json.loads(data)
         kind = event["type"]
         self.sent.append(kind)
+        if kind in ("session.create", "session.update"):
+            self.sessions.append(event["session"])
         if kind == "session.create":
             self.emit("session.created")
         elif kind == "conversation.item.create":
@@ -82,6 +86,8 @@ class BufferedSpeaker(io.AudioOutput):
         "normal_end",
         "cached_greeting",
         "new_reply",
+        "overlapping_audio",
+        "late_usage",
         "asr_before_normal_end",
         "new_reply_without_ids",
         "same_question",
@@ -139,9 +145,9 @@ async def test_volc_barge_in_stops_local_playout(monkeypatch, case):
 
         if case == "asr_before_normal_end":
             start_asr()
-        if case not in {"native_barge_in", "cached_greeting"}:
+        if case not in {"native_barge_in", "cached_greeting", "overlapping_audio"}:
             provider.emit("response.output_audio.done")
-        if case != "cached_greeting":
+        if case not in {"cached_greeting", "overlapping_audio", "late_usage"}:
             provider.emit("response.done")
         if case not in {"asr_before_normal_end", "new_reply_without_asr"}:
             start_asr()
@@ -155,6 +161,8 @@ async def test_volc_barge_in_stops_local_playout(monkeypatch, case):
         next_pcm = bytes([1, 0]) * 480
         new_audio = {
             "new_reply",
+            "overlapping_audio",
+            "late_usage",
             "asr_before_normal_end",
             "new_reply_without_ids",
             "same_question",
@@ -162,7 +170,6 @@ async def test_volc_barge_in_stops_local_playout(monkeypatch, case):
             "failed_asr",
         }
         if case in new_audio:
-            provider.emit("response.output_text.delta", delta="Another test response.")
             ids = {}
             if case != "new_reply_without_ids":
                 ids = {
@@ -171,6 +178,15 @@ async def test_volc_barge_in_stops_local_playout(monkeypatch, case):
                     else "new-question",
                     "response_id": "new-response",
                 }
+            text_ids = ids if case in {"overlapping_audio", "late_usage"} else {}
+            provider.emit(
+                "response.output_text.delta", delta="Another test response.", **text_ids
+            )
+            if case == "late_usage":
+                provider.emit("response.done", response_id="old-response")
+            if case == "overlapping_audio":
+                await asyncio.wait_for(speaker.flushed.wait(), 2)
+                assert not old_speech.interrupted
             provider.emit(
                 "response.output_audio.delta",
                 delta=base64.b64encode(next_pcm).decode(),
@@ -203,6 +219,10 @@ async def test_volc_barge_in_stops_local_playout(monkeypatch, case):
             await asyncio.wait_for(speaker.flushed.wait(), 2)
             speaker.on_playback_finished(playback_position=0.1, interrupted=False)
             await asyncio.wait_for(new_speech.wait_for_playout(), 2)
+            if case in {"overlapping_audio", "late_usage"}:
+                assert [
+                    m.text_content for m in new_speech.chat_items if m.type == "message"
+                ] == ["Another test response."]
         assert "response.cancel" not in provider.sent
     finally:
         await session.aclose()
@@ -334,9 +354,85 @@ async def test_tool_can_play_local_speech_before_returning_result(monkeypatch):
 
         speaker.on_playback_finished(playback_position=0.1, interrupted=False)
         result = await asyncio.wait_for(provider.tool_results.get(), 2)
+        initial, *updates = provider.sessions
+        assert [t["name"] for t in initial["tools"]] == ["run_action"]
+        assert any(update.get("tools") == initial["tools"] for update in updates)
         assert executed.is_set()
         assert result["call_id"] == "call-one"
         assert result["content"] == [{"type": "input_text", "text": "completed"}]
         assert "response.cancel" not in provider.sent
     finally:
         await session.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case", ["text", "audio", "no_ids", "canceled", "same_question", "failed_asr"]
+)
+async def test_seed_duplex_overlap_before_first_audio(monkeypatch, caplog, case):
+    provider = Provider()
+
+    async def connect(_session):
+        return provider
+
+    monkeypatch.setattr(RealtimeSession, "_create_ws_conn", connect)
+    model = volcengine.SeedDuplex(api_key="test")
+    session = AgentSession(llm=model, turn_handling={"turn_detection": "realtime_llm"})
+    speaker = BufferedSpeaker()
+    sync = TranscriptSynchronizer(next_in_chain_audio=speaker, next_in_chain_text=None)
+    session.output.audio = sync.audio_output
+    session.output.transcription = sync.text_output
+    model.bind_agent_session(session)
+    speeches = asyncio.Queue()
+    session.on("speech_created", lambda ev: speeches.put_nowait(ev.speech_handle))
+    text_started = asyncio.Event()
+    capture_text = sync.text_output.capture_text
+
+    async def capture(text):
+        await capture_text(text)
+        text_started.set()
+
+    monkeypatch.setattr(sync.text_output, "capture_text", capture)
+    await session.start(Agent(instructions="Test instructions"))
+    try:
+        old = {} if case == "no_ids" else {"response_id": "a", "question_id": "q1"}
+        new = {} if case == "no_ids" else {"response_id": "b", "question_id": "q2"}
+        if case == "same_question":
+            new["question_id"] = "q1"
+        provider.emit("response.output_text.delta", delta="First.", **old)
+        first = await asyncio.wait_for(speeches.get(), 2)
+        await asyncio.wait_for(text_started.wait(), 2)
+        asr = "conversation.item.input_audio_transcription."
+        provider.emit(asr + "started", item_id="input")
+        if case == "failed_asr":
+            provider.emit(asr + "failed", item_id="input")
+        else:
+            provider.emit(asr + "completed", item_id="input", transcript="Next?")
+        if case == "canceled":
+            provider.emit("response.canceled", **old)
+
+        continuing = case in {"same_question", "failed_asr"}
+        if not continuing and case != "audio":
+            provider.emit("response.output_text.delta", delta="Second.", **new)
+        pcm = b"\x01\x00" * 480
+        audio = base64.b64encode(pcm).decode()
+        provider.emit("response.output_audio.delta", delta=audio, **new)
+        if case == "audio":
+            provider.emit("response.output_text.delta", delta="Second.", **new)
+        provider.emit("response.output_audio.done", **new)
+        provider.emit("response.done", **new)
+        assert await asyncio.wait_for(speaker.frames.get(), 2) == pcm
+        await asyncio.wait_for(speaker.flushed.wait(), 2)
+        speaker.on_playback_finished(playback_position=0.02, interrupted=False)
+        active = first if continuing else await asyncio.wait_for(speeches.get(), 2)
+        await asyncio.wait_for(active.wait_for_playout(), 2)
+        assert first.interrupted == (not continuing)
+        assert not active.interrupted and speeches.empty()
+        assert [m.text_content for m in active.chat_items if m.type == "message"] == [
+            "First." if continuing else "Second."
+        ]
+        assert "response.cancel" not in provider.sent
+        assert "end_text_input called after close" not in caplog.text
+    finally:
+        await session.aclose()
+        await sync.aclose()

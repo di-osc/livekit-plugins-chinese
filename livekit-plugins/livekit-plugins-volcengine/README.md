@@ -18,6 +18,14 @@ session = AgentSession(llm=model, turn_handling={"turn_detection": "realtime_llm
 model.bind_agent_session(session)
 ```
 
+在 `session.start()` 前为 Agent 配置的工具会随 `session.create` 发给 SeedDuplex。
+用户插话时，插件按回复和问题 ID 分开处理新旧语音、字幕和工具调用。
+已开始播放的语音会等到新回复的音频到达再切换。
+
+向 SeedDuplex 显式提交历史时，如果一条助手消息前没有对应的用户消息，
+`RealtimeSession.update_chat_ctx()` 会在发送时补一个空用户占位，组成服务端需要的问答对。
+占位不写入本地历史。此操作不触发朗读，也不会自动同步 `session.say()` 的录音。
+
 `volcengine.SeedRealtime()` 接入豆包实时音视频模型 1.0。设置开通音视频服务的
 `VOLCENGINE_REALTIME_API_KEY`，调用 `model.bind_agent_session(session)`，再通过
 `room_io.RoomOptions(video_input=True)` 启用 LiveKit 房间的视频输入。完整用法见
