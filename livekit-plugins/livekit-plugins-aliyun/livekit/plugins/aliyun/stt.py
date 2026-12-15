@@ -328,28 +328,30 @@ class SpeechStream(stt.SpeechStream):
             try:
                 ws = await self._connect_ws()
                 await ws.send_json(self._opts.get_run_task_params(task_id=task_id))
-                tasks = [
+                reconnect = asyncio.create_task(self._reconnect_event.wait())
+                tasks = {
                     asyncio.create_task(send_task(ws)),
                     asyncio.create_task(recv_task(ws)),
-                ]
-                wait_reconnect_task = asyncio.create_task(self._reconnect_event.wait())
+                    reconnect,
+                }
                 try:
-                    done, _ = await asyncio.wait(
-                        [asyncio.gather(*tasks), wait_reconnect_task],
-                        return_when=asyncio.FIRST_COMPLETED,
-                    )  # type: ignore
-
-                    # propagate exceptions from completed tasks
-                    for task in done:
-                        if task != wait_reconnect_task:
+                    pending = tasks
+                    while reconnect in pending:
+                        done, pending = await asyncio.wait(
+                            pending, return_when=asyncio.FIRST_COMPLETED
+                        )
+                        for task in done:
                             task.result()
 
-                    if wait_reconnect_task not in done:
-                        break
+                        # The sender can finish before the final transcript arrives.
+                        if pending == {reconnect}:
+                            return
 
                     self._reconnect_event.clear()
                 finally:
-                    await utils.aio.gracefully_cancel(*tasks, wait_reconnect_task)
+                    for task in tasks:
+                        task.cancel()
+                    await asyncio.gather(*tasks, return_exceptions=True)
             finally:
                 if ws is not None:
                     await ws.close()
