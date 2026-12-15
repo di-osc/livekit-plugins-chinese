@@ -1,5 +1,18 @@
+import asyncio
+import gc
+import json
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
 import pytest
-from livekit.agents import DEFAULT_API_CONNECT_OPTIONS
+from aiohttp import WSMessage, WSMsgType
+from livekit import rtc
+from livekit.agents import (
+    DEFAULT_API_CONNECT_OPTIONS,
+    APIConnectOptions,
+    APIStatusError,
+    stt,
+)
 
 from livekit.plugins.aliyun.stt import STT, SpeechStream
 
@@ -10,6 +23,113 @@ class _EventChannel:
 
     def send_nowait(self, event: object) -> None:
         self.events.append(event)
+
+
+class _FakeWS:
+    def __init__(self) -> None:
+        self.incoming: asyncio.Queue[WSMessage] = asyncio.Queue()
+        self.receiving = asyncio.Event()
+        self.audio_sent = asyncio.Event()
+        self.finish_sent = asyncio.Event()
+        self.closed = False
+
+    def event(self, name: str, **payload: object) -> None:
+        data = json.dumps({"header": {"event": name}, "payload": payload})
+        self.incoming.put_nowait(WSMessage(type=WSMsgType.TEXT, data=data, extra=None))
+
+    async def receive(self) -> WSMessage:
+        self.receiving.set()
+        try:
+            return await self.incoming.get()
+        finally:
+            self.receiving.clear()
+
+    async def send_json(self, data: dict) -> None:
+        if data["header"]["action"] == "finish-task":
+            self.finish_sent.set()
+
+    async def send_bytes(self, data: bytes) -> None:
+        self.audio_sent.set()
+
+    async def close(self) -> None:
+        assert not self.receiving.is_set()
+        self.closed = True
+
+
+def _stream(*sockets: _FakeWS) -> SpeechStream:
+    session = SimpleNamespace(ws_connect=AsyncMock(side_effect=sockets))
+    plugin = STT(api_key="test", http_session=session)
+    return plugin.stream(conn_options=APIConnectOptions(max_retry=0))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("started", [False, True])
+async def test_close_while_waiting_for_websocket(
+    started: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    ws = _FakeWS()
+    async with _stream(ws) as stream:
+        await asyncio.wait_for(ws.receiving.wait(), timeout=2)
+        if started:
+            ws.event("task-started")
+            stream.push_frame(rtc.AudioFrame.create(16000, 1, 1600))
+            await asyncio.wait_for(ws.audio_sent.wait(), timeout=2)
+
+    assert ws.closed
+    # asyncio reports unobserved exceptions when the last reference is dropped.
+    del stream
+    gc.collect()
+    assert "exception was never retrieved" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_reconnect_cleans_up_and_propagates_task_failure(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    first, second = _FakeWS(), _FakeWS()
+    async with _stream(first, second) as stream:
+        await asyncio.wait_for(first.receiving.wait(), timeout=2)
+        stream._reconnect_event.set()
+        await asyncio.wait_for(second.receiving.wait(), timeout=2)
+        assert first.closed
+        second.event("task-failed")
+        with pytest.raises(APIStatusError, match="stt task failed"):
+            await asyncio.wait_for(anext(stream), timeout=2)
+
+    assert second.closed
+    gc.collect()
+    assert "exception was never retrieved" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_end_input_waits_for_final_transcript() -> None:
+    ws = _FakeWS()
+    async with _stream(ws) as stream:
+        ws.event("task-started")
+        stream.push_frame(rtc.AudioFrame.create(16000, 1, 320))
+        stream.end_input()
+        await asyncio.wait_for(ws.finish_sent.wait(), timeout=2)
+        ws.event(
+            "result-generated",
+            output={
+                "sentence": {
+                    "sentence_end": True,
+                    "begin_time": 0,
+                    "end_time": 20,
+                    "text": "你好",
+                }
+            },
+        )
+        ws.event("task-finished")
+        events = [event async for event in stream]
+
+    assert ws.closed
+    assert [event.type for event in events] == [
+        stt.SpeechEventType.START_OF_SPEECH,
+        stt.SpeechEventType.FINAL_TRANSCRIPT,
+        stt.SpeechEventType.END_OF_SPEECH,
+    ]
+    assert events[1].alternatives[0].text == "你好"
 
 
 def test_stream_normalizes_missing_provider_timestamps() -> None:
