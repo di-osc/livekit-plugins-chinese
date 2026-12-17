@@ -16,8 +16,9 @@
 
 ### 📦 支持调整
 
-以下厂商插件将逐步停止维护：
+以下插件将逐步停止维护：
 
+- FlashTTS
 - 百度
 - MiniMax（建议迁移至 LiveKit 官方插件）
 - 腾讯
@@ -38,7 +39,7 @@
 | 火山引擎 | ✅ | ✅ | ✅ | ✅ | ✅ | ❎ | ❎ | ❎ | [点击这里](livekit-plugins/livekit-plugins-volcengine) |
 | 阿里云 | ✅ | ✅ | ✅ | ✅ | ✅ | ❎ | ❎ | ❎ | [点击这里](livekit-plugins/livekit-plugins-aliyun) |
 | Dify | ❎ | ❎ | ✅ | ❎ | ❎ | ❎ | ❎ | ❎ | [点击这里](livekit-plugins/livekit-plugins-dify) |
-| FlashTTS | ❎ | ✅ | ❎ | ❎ | ❎ | ❎ | ❎ | ❎ | [点击这里](livekit-plugins/livekit-plugins-flashtts) |
+| FlashTTS（将逐步停止支持） | ❎ | ✅ | ❎ | ❎ | ❎ | ❎ | ❎ | ❎ | [点击这里](livekit-plugins/livekit-plugins-flashtts) |
 | DuplexJev | ❎ | ❎ | ❎ | ❎ | ❎ | ❎ | ✅ | ✅ | [点击这里](livekit-plugins/livekit-plugins-duplexjev-detectors) |
 | FireRed VAD | ❎ | ❎ | ❎ | ❎ | ❎ | ✅ | ❎ | ❎ | [点击这里](livekit-plugins/livekit-plugins-firered-vad) |
 | FSMN VAD | ❎ | ❎ | ❎ | ❎ | ❎ | ✅ | ❎ | ❎ | [点击这里](livekit-plugins/livekit-plugins-fsmn-vad) |
