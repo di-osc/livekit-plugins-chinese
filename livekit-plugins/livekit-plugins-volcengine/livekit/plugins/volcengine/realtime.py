@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 import aiohttp
 from livekit import rtc
-from livekit.agents import llm, utils
+from livekit.agents import llm, utils, vad
 from livekit.agents.metrics import RealtimeModelMetrics
 from livekit.agents.metrics.base import Metadata
 from livekit.agents.types import (
@@ -26,6 +26,7 @@ from livekit.agents.types import (
     NotGivenOr,
 )
 
+from ._duplex_interruption import DuplexInterruption
 from .log import logger
 
 if TYPE_CHECKING:
@@ -440,7 +441,14 @@ class SeedDuplex(_SeedModel):
         *,
         eager_tool_outputs: bool = False,
         audit_response: str | None = None,
+        interruption_vad: vad.VAD | None = None,
+        min_interruption_duration: float = 0.16,
+        message_truncation: bool = True,
     ) -> None:
+        if min_interruption_duration < 0:
+            raise ValueError("min_interruption_duration must be non-negative")
+        self._interruption_vad = interruption_vad
+        self._min_interruption_duration = min_interruption_duration
         if not utils.is_given(modalities):
             modalities = ["text", "audio"] if audio_output else ["text"]
         api_key = _clean_secret(
@@ -478,6 +486,9 @@ class SeedDuplex(_SeedModel):
             http_session=http_session,
             audio_output="audio" in modalities,
             eager_tool_outputs=eager_tool_outputs,
+        )
+        self.capabilities.message_truncation = (
+            message_truncation and self.capabilities.audio_output
         )
 
     @property
@@ -587,6 +598,17 @@ class RealtimeSession(llm.RealtimeSession):
         self._reply = _ReplyIds()
         self._audio_reply = _ReplyIds()
         self._replaced: deque[_ReplyIds] = deque(maxlen=8)
+        self._duplex = (
+            DuplexInterruption(
+                self,
+                detector=realtime_model._interruption_vad,
+                min_duration=realtime_model._min_interruption_duration,
+                truncate=realtime_model.capabilities.message_truncation,
+            )
+            if isinstance(realtime_model, SeedDuplex)
+            and realtime_model.capabilities.audio_output
+            else None
+        )
         self._remote_chat_ctx = llm.remote_chat_context.RemoteChatContext()
         self._chat_ctx = llm.ChatContext.empty()
 
@@ -636,8 +658,12 @@ class RealtimeSession(llm.RealtimeSession):
             raise
         finally:
             self._close_generation()
-            if ws_conn is not None:
-                await ws_conn.close()
+            try:
+                if ws_conn is not None:
+                    await ws_conn.close()
+            finally:
+                if self._duplex:
+                    await self._duplex.aclose()
 
     async def _create_ws_conn(self) -> aiohttp.ClientWebSocketResponse:
         opts = self._opts
@@ -740,6 +766,8 @@ class RealtimeSession(llm.RealtimeSession):
                 )
                 kind = event.get("type", "")
                 if kind == "error":
+                    if self._duplex and self._duplex.handle_error(event):
+                        continue
                     raise RuntimeError(event)
                 if kind == "session.closed" and self._close_ack_timeout is not None:
                     session_closed.set()
@@ -796,6 +824,10 @@ class RealtimeSession(llm.RealtimeSession):
                     data = base64.b64decode(event.get("delta", ""))
                     if data:
                         self._current_generation.received_audio = True
+                        if self._duplex and self._reply.response:
+                            self._duplex.remember(
+                                self._current_item, self._reply.response
+                            )
                     if not self._current_item.audio_discarded:
                         self._current_item.audio_ch.send_nowait(
                             rtc.AudioFrame(
@@ -872,6 +904,8 @@ class RealtimeSession(llm.RealtimeSession):
             self._speech_at_asr_start = None
 
     def _accept_response_data(self, kind: str, event: dict[str, Any]) -> bool:
+        if self._duplex and not self._duplex.accept(kind, event):
+            return False
         if not kind.startswith("response."):
             return True
 
@@ -900,6 +934,8 @@ class RealtimeSession(llm.RealtimeSession):
             self._current_item is not None
             and self._current_item.message_id == self._message_at_asr_start
         )
+        if kind == "response.canceled" and self._duplex and self._current_item:
+            self._duplex.server_canceled(self._current_item)
         if previous and kind == "response.canceled":
             if self._reply.response or self._reply.question:
                 self._replaced.append(self._reply)
@@ -907,13 +943,17 @@ class RealtimeSession(llm.RealtimeSession):
             return False
 
         audio = kind == "response.output_audio.delta"
-        if audio and not self._realtime_model.capabilities.audio_output:
+        audio_start = kind == "response.output_audio.started"
+        if (
+            audio or audio_start
+        ) and not self._realtime_model.capabilities.audio_output:
             return True
         if kind == "response.function_call_arguments.done":
             if not event.get("items"):
                 return True
-        elif not (audio or kind == "response.output_text.delta") or not event.get(
-            "delta"
+        elif not audio_start and (
+            not (audio or kind == "response.output_text.delta")
+            or not event.get("delta")
         ):
             return True
 
@@ -1302,6 +1342,9 @@ class RealtimeSession(llm.RealtimeSession):
         )
 
     def push_audio(self, frame: rtc.AudioFrame) -> None:
+        if self._duplex:
+            # Let the local detector react before uplink resampling and batching.
+            self._duplex.push_audio(frame)
         if self._audio_muted:
             self._audio_muted = False
             self._send_json_event(
@@ -1392,6 +1435,19 @@ class RealtimeSession(llm.RealtimeSession):
         self._discard_playing_audio(speech)
         if speech is not None and speech is self._locally_interrupted_speech:
             return
+        if self._duplex:
+            if self._playing_audio:
+                playing, item = self._playing_audio
+                if playing is not speech or item is not self._current_item:
+                    return
+            elif speech is not None and speech is self._realtime_model._local_speech:
+                return
+            # Standalone callers can interrupt twice before the server ACK.
+            if self._current_item is None:
+                return
+            if self._current_item.response_id:
+                self._duplex.cancel(self._current_item)
+                return
         self._send_json_event(
             {"type": "response.cancel", "event_id": utils.shortuuid("event_")}
         )
@@ -1404,7 +1460,9 @@ class RealtimeSession(llm.RealtimeSession):
         audio_end_ms: int,
         audio_transcript: NotGivenOr[str] = NOT_GIVEN,
     ) -> None:
-        """The SeedDuplex session has no remote truncation implementation."""
+        """Align the provider's audio history with the actual playout position."""
+        if self._duplex and "audio" in modalities:
+            self._duplex.truncate(message_id, audio_end_ms)
 
     async def aclose(self) -> None:
         self._send_json_event(

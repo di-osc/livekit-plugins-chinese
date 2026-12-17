@@ -24,16 +24,16 @@ async def entrypoint(ctx: agents.JobContext) -> None:
             "VOLCENGINE_REALTIME_APP_ID 和 VOLCENGINE_REALTIME_ACCESS_TOKEN"
         )
 
-    session = AgentSession(
-        llm=volcengine.SeedDuplex(
-            api_key=api_key,
-            app_id=app_id,
-            access_token=access_token,
-            speaker="zh_female_vv_jupiter_bigtts",
-            system_role="你是一个简洁、友好的中文语音助手。",
-            opening="你好，请问有什么可以帮你？",
-        )
+    model = volcengine.SeedDuplex(
+        api_key=api_key,
+        app_id=app_id,
+        access_token=access_token,
+        speaker="zh_female_vv_jupiter_bigtts",
+        system_role="你是一个简洁、友好的中文语音助手。",
+        opening="你好，请问有什么可以帮你？",
     )
+    session = AgentSession(llm=model, turn_handling={"turn_detection": "realtime_llm"})
+    model.bind_agent_session(session)
 
     await session.start(
         room=ctx.room,

@@ -100,6 +100,35 @@ session = AgentSession(
 `1.2.6.1`。输入音频为 16 kHz PCM，输出音频为 24 kHz `pcm_s16le`。
 音色和资源权限见[火山官方文档](https://docs.volcengine.com/docs/doubao-voice/end-to-end-real-time-voice-full-duplex-version?lang=zh)。
 
+### 用户插话时停止播放
+
+默认由火山判断话轮。在 `session.start()` 前调用 `model.bind_agent_session(session)`，插件就能清理 LiveKit 中排队的旧语音。
+要在火山返回新回复之前停播，可以传入本地 VAD。下面的示例需要安装 `livekit-plugins-silero`。
+
+```python
+from livekit.agents import AgentSession
+from livekit.plugins import silero, volcengine
+
+model = volcengine.SeedDuplex(
+    interruption_vad=silero.VAD.load(min_silence_duration=0.16),
+    min_interruption_duration=0.16,
+)
+session = AgentSession(llm=model, turn_handling={"turn_detection": "realtime_llm"})
+model.bind_agent_session(session)
+```
+
+`interruption_vad` 默认为 `None`。启用后，检测到持续人声时，插件只停掉用户起音时正在播放、允许打断的模型回复。
+`min_interruption_duration` 单位为秒，默认 0.16。它是人声时长门槛，实际延迟还受检测器和音频设备影响。
+本地检测不提交话轮，简短附和也可能触发停播。使用扬声器时保留 LiveKit 的回声消除预热。
+只有在无回声的虚拟回放或已可靠消除回声的环境中，才考虑在 `AgentSession` 上设置 `aec_warmup_duration=0`。
+
+SeedDuplex 语音输出默认开启 `message_truncation`。当 LiveKit 回报有效播放位置且能匹配火山回复 ID 时，
+插件按 `audio_end_ms` 截断服务端助手消息。主动取消生成时，插件等旧回复结束或下一轮开始再提交截断，避免完整生成结果覆盖断点。
+火山公开协议尚未列出这个事件。如需禁用，传入 `message_truncation=False`。
+这两个选项都不影响纯文本输出和音视频模型 `SeedRealtime`。
+
+### 用量和费用
+
 每轮 `response.done` 会产生 LiveKit `RealtimeModelMetrics`，并记录输入/输出的文本、
 音频及缓存 Token。插件同时按中国区后付费公开目录价估算单轮和会话累计费用：输入文本
 10 元/百万 Token、输入音频 80 元/百万 Token、缓存输入 5 元/百万 Token、输出文本
@@ -248,5 +277,8 @@ volcengine.SeedDuplex(
     enable_volc_websearch=False,
     volc_websearch_type="web_summary",
     audio_output=True,
+    interruption_vad=None,
+    min_interruption_duration=0.16,
+    message_truncation=True,
 )
 ```

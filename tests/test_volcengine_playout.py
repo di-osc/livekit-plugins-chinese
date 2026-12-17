@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import aiohttp
 import pytest
 from livekit import rtc
-from livekit.agents import Agent, AgentSession, RunContext, function_tool, llm
+from livekit.agents import Agent, AgentSession, RunContext, function_tool, llm, vad
 from livekit.agents.voice import SpeechHandle, io
 from livekit.agents.voice.transcription import TranscriptSynchronizer
 from livekit.plugins import volcengine
@@ -18,6 +18,7 @@ class Provider:
         self.events = asyncio.Queue()
         self.sent = []
         self.tool_results = asyncio.Queue()
+        self.cuts = asyncio.Queue()
         self.sessions = []
 
     def emit(self, kind, **fields):
@@ -29,6 +30,8 @@ class Provider:
         self.sent.append(kind)
         if kind in ("session.create", "session.update"):
             self.sessions.append(event["session"])
+        if kind == "conversation.item.truncate":
+            self.cuts.put_nowait(event)
         if kind == "session.create":
             self.emit("session.created")
         elif kind == "conversation.item.create":
@@ -76,6 +79,289 @@ class BufferedSpeaker(io.AudioOutput):
     def clear_buffer(self):
         self.cleared.set()
         self.on_playback_finished(playback_position=0, interrupted=True)
+
+
+class VoiceDetector:
+    def __init__(self):
+        self.events = asyncio.Queue()
+        self.closed = False
+        self.frames = 0
+
+    def stream(self):
+        return self
+
+    def push_frame(self, frame):
+        assert frame.sample_rate == 24000
+        self.frames += 1
+
+    def emit(self, kind, duration, probability=1.0):
+        self.events.put_nowait(
+            SimpleNamespace(
+                type=kind,
+                timestamp=duration,
+                speech_duration=duration,
+                probability=probability,
+            )
+        )
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        return await self.events.get()
+
+    async def aclose(self):
+        self.closed = True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "boundary",
+    [
+        "done",
+        "next_asr",
+        "already_finished",
+        "queued",
+        "audio_done_only",
+        "disabled",
+        "text_before_audio",
+        "no_start_events",
+    ],
+)
+async def test_seed_duplex_interrupt_and_truncate(monkeypatch, boundary):
+    provider = Provider()
+
+    async def connect(_session):
+        return provider
+
+    monkeypatch.setattr(RealtimeSession, "_create_ws_conn", connect)
+    detector = VoiceDetector()
+    model = volcengine.SeedDuplex(
+        api_key="test",
+        interruption_vad=detector,
+        message_truncation=boundary != "disabled",
+    )
+    session = AgentSession(llm=model, turn_handling={"turn_detection": "realtime_llm"})
+    speaker = BufferedSpeaker()
+
+    def clear():
+        speaker.cleared.set()
+        speaker.on_playback_finished(playback_position=0.02, interrupted=True)
+
+    monkeypatch.setattr(speaker, "clear_buffer", clear)
+    session.output.audio = speaker
+    model.bind_agent_session(session)
+    handles = []
+    session.on("speech_created", lambda e: handles.append(e.speech_handle))
+    await session.start(Agent(instructions="Test"))
+    rt = next(iter(model._sessions))
+    emit = provider.emit
+    try:
+        old = bytes([1, 0]) * 480
+        new = bytes([2, 0]) * 480
+        if boundary == "no_start_events":
+            emit("response.output_text.delta", response_id="old", delta="Old")
+        else:
+            emit("response.output_audio.started", response_id="old", question_id="q")
+        emit("response.output_audio.delta", delta=base64.b64encode(old).decode())
+        if boundary in {"already_finished", "audio_done_only", "queued"}:
+            emit("response.output_audio.done", response_id="old")
+        if boundary in {"already_finished", "queued"}:
+            emit("response.done", response={"id": "old", "usage": {"input_tokens": 7}})
+        assert await asyncio.wait_for(speaker.frames.get(), 2) == old
+        if boundary == "queued":
+            emit("response.output_audio.started", response_id="new")
+            emit("response.output_audio.delta", delta=base64.b64encode(new).decode())
+            await asyncio.sleep(0)
+            assert rt._current_item.response_id == "new"
+        first = handles[0]
+        mid = rt._playing_audio[1].message_id
+        assert mid != "old"
+        rt.push_audio(rtc.AudioFrame.create(24000, 1, 480))
+        assert detector.frames == 1
+        detector.emit(vad.VADEventType.START_OF_SPEECH, 0.064)
+        detector.emit(vad.VADEventType.INFERENCE_DONE, 0.16, 0.01)
+        detector.emit(vad.VADEventType.END_OF_SPEECH, 0.2)
+        await asyncio.sleep(0)
+        assert not first.interrupted
+        detector.emit(vad.VADEventType.START_OF_SPEECH, 0.064)
+        detector.emit(vad.VADEventType.INFERENCE_DONE, 0.16)
+        await asyncio.wait_for(first.wait_for_playout(), 2)
+        assert first.interrupted and speaker.cleared.is_set()
+        assert provider.sent.count("response.cancel") == (
+            boundary not in {"already_finished", "audio_done_only", "queued"}
+        )
+        if boundary not in {"already_finished", "queued"}:
+            assert provider.cuts.empty()
+            if boundary not in {"next_asr", "audio_done_only"}:
+                emit("response.canceled")
+            emit("response.output_audio.delta", delta=base64.b64encode(old).decode())
+            emit("response.output_audio.done", response_id="old")
+            if boundary != "next_asr":
+                emit("response.done", usage={"input_tokens": 7})
+        emit("conversation.item.input_audio_transcription.started", item_id="next")
+        if boundary != "disabled":
+            cut = await asyncio.wait_for(provider.cuts.get(), 2)
+            assert cut["item_id"] == "old"
+            assert cut["audio_end_ms"] == 20 and cut["content_index"] == 0
+            rt.truncate(message_id=mid, modalities=["audio"], audio_end_ms=1)
+            emit("conversation.item.truncated")
+        emit(
+            "conversation.item.input_audio_transcription.completed",
+            item_id="next",
+            transcript="next",
+        )
+        if boundary in {"text_before_audio", "no_start_events"}:
+            emit("response.output_text.delta", response_id="new", delta="Next")
+        if boundary == "text_before_audio":
+            # A new transcript can arrive before the last anonymous audio
+            # packet of the canceled reply. It is not an audio boundary.
+            emit("response.output_audio.delta", delta=base64.b64encode(old).decode())
+        if boundary not in {"no_start_events", "queued"}:
+            emit("response.output_audio.started", response_id="new")
+        if boundary == "next_asr":
+            emit("response.canceled")
+            emit("response.done", response={"id": "old", "usage": {"input_tokens": 7}})
+        emit(
+            "response.output_audio.delta",
+            response_id="old",
+            delta=base64.b64encode(old).decode(),
+        )
+        if boundary != "queued":
+            emit("response.output_audio.delta", delta=base64.b64encode(new).decode())
+        emit("response.output_audio.done", response_id="new")
+        emit("response.done", response={"id": "new", "usage": {"input_tokens": 11}})
+        assert await asyncio.wait_for(speaker.frames.get(), 2) == new
+        await asyncio.wait_for(speaker.flushed.wait(), 2)
+        speaker.on_playback_finished(playback_position=0.02, interrupted=False)
+        await asyncio.wait_for(handles[-1].wait_for_playout(), 2)
+        assert len(handles) == 2 and not handles[-1].interrupted
+        assert provider.cuts.empty() and rt.usage.input_tokens == 18
+    finally:
+        await session.aclose()
+        await model.aclose()
+    assert detector.closed
+
+
+def test_seed_duplex_voice_options():
+    with pytest.raises(ValueError, match="min_interruption_duration"):
+        volcengine.SeedDuplex(api_key="test", min_interruption_duration=-1)
+    assert volcengine.SeedDuplex(api_key="test").capabilities.message_truncation
+    text = volcengine.SeedDuplex(api_key="test", audio_output=False)
+    assert not text.capabilities.message_truncation
+    assert not volcengine.SeedRealtime(api_key="test").capabilities.message_truncation
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["protected", "unidentified", "late", "broken_vad"])
+async def test_seed_duplex_ignores_unsafe_interruptions(monkeypatch, case):
+    provider = Provider()
+
+    async def connect(_session):
+        return provider
+
+    monkeypatch.setattr(RealtimeSession, "_create_ws_conn", connect)
+    detector = VoiceDetector()
+    model = volcengine.SeedDuplex(api_key="test", interruption_vad=detector)
+    session = AgentSession(llm=model, turn_handling={"turn_detection": "realtime_llm"})
+    speaker = BufferedSpeaker()
+    session.output.audio = speaker
+    model.bind_agent_session(session)
+    await session.start(Agent(instructions="Test"))
+    rt = next(iter(model._sessions))
+    try:
+        if case != "unidentified":
+            provider.emit("response.output_audio.started", response_id="old")
+        provider.emit(
+            "response.output_audio.delta", delta=base64.b64encode(bytes(960)).decode()
+        )
+        await asyncio.wait_for(speaker.frames.get(), 2)
+        speech = session.current_speech
+        if case == "protected":
+            speech.allow_interruptions = False
+        if case == "broken_vad":
+
+            def fail(frame):
+                raise RuntimeError("detector error")
+
+            monkeypatch.setattr(detector, "push_frame", fail)
+        for _ in range(21 if case == "late" else 3):
+            rt.push_audio(rtc.AudioFrame.create(24000, 1, 480))
+        detector.emit(vad.VADEventType.START_OF_SPEECH, 0.064)
+        detector.emit(vad.VADEventType.INFERENCE_DONE, 0.16)
+        provider.emit("response.output_audio.done")
+        provider.emit("response.done")
+        await asyncio.wait_for(speaker.flushed.wait(), 2)
+        speaker.on_playback_finished(playback_position=0.02, interrupted=False)
+        await asyncio.wait_for(speech.wait_for_playout(), 2)
+        assert not speech.interrupted
+        assert "input_audio_buffer.append" in provider.sent
+        assert "response.cancel" not in provider.sent
+        assert provider.cuts.empty()
+    finally:
+        await session.aclose()
+        await model.aclose()
+    assert detector.closed
+
+
+@pytest.mark.asyncio
+async def test_seed_duplex_manual_cancel_and_truncate_error(monkeypatch, caplog):
+    provider = Provider()
+    ready = asyncio.Event()
+
+    async def connect(_session):
+        return provider
+
+    monkeypatch.setattr(RealtimeSession, "_create_ws_conn", connect)
+    model = volcengine.SeedDuplex(api_key="test")
+    rt = model.session()
+    monkeypatch.setattr(rt, "_on_session_ready", lambda ws: ready.set())
+    generations = asyncio.Queue()
+    rt.on("generation_created", generations.put_nowait)
+    emit = provider.emit
+    audio = base64.b64encode(bytes(960)).decode()
+    try:
+        await asyncio.wait_for(ready.wait(), 2)
+        emit("response.output_text.delta", response_id="old", delta="Old")
+        emit("response.output_audio.delta", delta=audio)
+        first = await asyncio.wait_for(generations.get(), 2)
+        msg = await first.message_stream.__anext__()
+        rt.interrupt()
+        rt.interrupt()
+        for modalities, ms in [(["text"], 10), (["audio"], 0), (["audio"], 17)]:
+            rt.truncate(
+                message_id=msg.message_id, modalities=modalities, audio_end_ms=ms
+            )
+        emit("response.canceled")
+        emit("response.output_audio.delta", delta=audio)
+        emit("response.done", response_id="old")
+        cut = await asyncio.wait_for(provider.cuts.get(), 2)
+        assert cut["item_id"] == "old" and cut["audio_end_ms"] == 17
+        assert provider.sent.count("response.cancel") == 1
+        emit("error", error={"event_id": cut["event_id"]})
+        emit(
+            "response.function_call_arguments.done",
+            response_id="tool",
+            items=[{"call_id": "call", "name": "lookup", "arguments": "{}"}],
+        )
+        emit("response.done", response_id="tool")
+        second = await asyncio.wait_for(generations.get(), 2)
+        assert [call.name async for call in second.function_stream] == ["lookup"]
+        assert "disabling it for this session" in caplog.text
+        assert model.capabilities.message_truncation
+        emit("response.output_audio.delta", response_id="new", delta=audio)
+        emit("response.done", response_id="new")
+        third = await asyncio.wait_for(generations.get(), 2)
+        [msg] = [m async for m in third.message_stream]
+        assert len([frame async for frame in msg.audio_stream]) == 1
+        rt.truncate(message_id=msg.message_id, modalities=["audio"], audio_end_ms=10)
+        emit("error", error={"event_id": "another", "message": "unrelated error"})
+        with pytest.raises(RuntimeError, match="unrelated error"):
+            await asyncio.wait_for(asyncio.shield(rt._main_atask), 2)
+        assert provider.cuts.empty()
+    finally:
+        if not rt._main_atask.done():
+            await model.aclose()
 
 
 @pytest.mark.asyncio
@@ -436,3 +722,53 @@ async def test_seed_duplex_overlap_before_first_audio(monkeypatch, caplog, case)
     finally:
         await session.aclose()
         await sync.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("server_cancel", [True, False])
+async def test_duplex_playback_position_before_response_done(
+    monkeypatch, server_cancel
+):
+    provider = Provider()
+
+    async def connect(_session):
+        return provider
+
+    monkeypatch.setattr(RealtimeSession, "_create_ws_conn", connect)
+    rt = volcengine.SeedDuplex(api_key="test").session()
+    ready = asyncio.Event()
+    monkeypatch.setattr(rt, "_on_session_ready", lambda ws: ready.set())
+    await asyncio.wait_for(ready.wait(), 2)
+    generations = asyncio.Queue()
+    rt.on("generation_created", generations.put_nowait)
+    emit = provider.emit
+    try:
+        emit("response.output_audio.started", response_id="old")
+        emit("response.output_audio.delta", delta="AQI=")
+        generation = await asyncio.wait_for(generations.get(), 2)
+        message = await generation.message_stream.__anext__()
+        rt.truncate(
+            message_id=message.message_id, modalities=["audio"], audio_end_ms=15
+        )
+        if server_cancel:
+            emit("response.canceled", response_id="old")
+            emit("response.output_audio.delta", delta="AQI=")
+        emit("response.output_audio.done", response_id="old")
+        with pytest.raises(StopAsyncIteration):
+            await asyncio.wait_for(generation.message_stream.__anext__(), 2)
+        assert provider.cuts.empty()
+        emit("response.done", response_id="old", usage={"input_tokens": 3})
+        cut = await asyncio.wait_for(provider.cuts.get(), 2)
+        assert cut["item_id"] == "old" and cut["audio_end_ms"] == 15
+        rt.interrupt()
+        emit("response.output_audio.started", response_id="new")
+        emit("response.output_audio.delta", delta="AwQ=")
+        emit("response.done", response_id="new")
+        new = await asyncio.wait_for(generations.get(), 2)
+        [msg] = [m async for m in new.message_stream]
+        assert [bytes(f.data) async for f in msg.audio_stream] == [bytes([3, 4])]
+        assert generations.empty() and provider.cuts.empty()
+        assert rt.usage.input_tokens == 3
+        assert "response.cancel" not in provider.sent
+    finally:
+        await rt.aclose()

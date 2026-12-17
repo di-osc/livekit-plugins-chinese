@@ -13,17 +13,30 @@
 设置豆包语音 `VOLCENGINE_REALTIME_API_KEY` 即可使用新版鉴权。使用旧版鉴权时，同时设置
 `VOLCENGINE_REALTIME_APP_ID` 和 `VOLCENGINE_REALTIME_ACCESS_TOKEN`，并留空 API Key。
 
-使用 LiveKit `AgentSession` 时，在启动会话前绑定本地播放。火山判定插话后，会清掉上一句在 LiveKit 中排队的音频。
+使用 LiveKit `AgentSession` 时，在启动会话前绑定本地播放。默认由火山判断话轮，通常在新回复的首帧到达时切换播放。
+如果需要在用户开口时更快停播，可额外安装 `livekit-plugins-silero` 并传入本地 VAD。
 
 ```python
-model = volcengine.SeedDuplex()
+from livekit.agents import AgentSession
+from livekit.plugins import silero, volcengine
+
+model = volcengine.SeedDuplex(
+    interruption_vad=silero.VAD.load(min_silence_duration=0.16),
+    min_interruption_duration=0.16,
+)
 session = AgentSession(llm=model, turn_handling={"turn_detection": "realtime_llm"})
 model.bind_agent_session(session)
 ```
 
+本地 VAD 只提前打断正在播放且允许打断的模型语音。它不提交话轮，也不判断用户说了什么。
+省略 `interruption_vad` 即可仅使用服务端检测。使用扬声器时请保留回声消除保护。
+在无回声的虚拟回放中，可给 `AgentSession` 设置 `aec_warmup_duration=0`，避免首次播放时输入被替换为静音。
+
+SeedDuplex 语音输出默认使用 LiveKit 回报的播放进度截断被打断的助手历史。
+火山公开协议尚未列出 `conversation.item.truncate`，可用 `message_truncation=False` 关闭。
+
 在 `session.start()` 前为 Agent 配置的工具会随 `session.create` 发给 SeedDuplex。
 用户插话时，插件按回复和问题 ID 分开处理新旧语音、字幕和工具调用。
-已开始播放的语音会等到新回复的音频到达再切换。
 
 向 SeedDuplex 显式提交历史时，如果一条助手消息前没有对应的用户消息，
 `RealtimeSession.update_chat_ctx()` 会在发送时补一个空用户占位，组成服务端需要的问答对。
