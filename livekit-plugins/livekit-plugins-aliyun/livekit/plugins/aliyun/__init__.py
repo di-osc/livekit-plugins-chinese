@@ -22,6 +22,7 @@ from .realtime import (
 )
 from .stt import STT
 from .tts import TTS
+from .realtime.warmup import WarmupModel, WarmupSession
 from .version import __version__
 
 __all__ = [
@@ -47,6 +48,8 @@ __all__ = [
     "ServerVadOptions",
     "SmartTurnOptions",
     "TurnDetection",
+    "WarmupModel",
+    "WarmupSession",
     "__version__",
 ]
 

@@ -6,7 +6,8 @@ from concurrent.futures import ThreadPoolExecutor
 from math import ceil, isfinite
 from pathlib import Path
 from threading import local
-from time import perf_counter
+from time import monotonic, perf_counter
+from collections.abc import Callable
 
 import numpy as np
 from livekit import rtc
@@ -94,8 +95,11 @@ class VAD(vad.VAD):
     def provider(self) -> str:
         return "FireRedTeam"
 
+    # Optional per-stream observer, with monotonic arrival time of the speech onset.
+    observe: Callable[[vad.VADEvent, float | None], None] | None = None
+
     def stream(self) -> VADStream:
-        return VADStream(self)
+        return _TimedStream(self) if self.observe is not None else VADStream(self)
 
 
 class VADStream(vad.VADStream):
@@ -286,3 +290,29 @@ class VADStream(vad.VADStream):
                     await self._flush(executor)
         finally:
             await asyncio.to_thread(executor.shutdown, cancel_futures=True)
+
+
+class _TimedStream(VADStream):
+    def __init__(self, detector):
+        self.observe = detector.observe
+        self.arrivals = deque(maxlen=256)
+        self.elapsed = 0.0
+        super().__init__(detector)
+
+    def push_frame(self, frame):
+        self.arrivals.append((self.elapsed, monotonic()))
+        self.elapsed += frame.duration
+        super().push_frame(frame)
+
+    async def __anext__(self):
+        event = await super().__anext__()
+        frame_at = None
+        if event.type == vad.VADEventType.START_OF_SPEECH:
+            # 按样本时间匹配第一帧，包含插件分块、重采样和实际排队时间。
+            start = event.timestamp - event.speech_duration
+            frame_at = next(
+                (at for pos, at in reversed(self.arrivals) if pos <= start + 1e-6), None
+            )
+        if event.speaking or event.type != vad.VADEventType.INFERENCE_DONE:
+            self.observe(event, frame_at)
+        return event

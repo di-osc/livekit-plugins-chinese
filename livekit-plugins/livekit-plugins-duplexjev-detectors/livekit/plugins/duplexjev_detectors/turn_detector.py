@@ -16,6 +16,7 @@ import base64
 import itertools
 import os
 import time
+from collections.abc import Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import partial
@@ -24,7 +25,6 @@ from uuid import uuid4
 
 import aiohttp
 import numpy as np
-
 from livekit import rtc
 from livekit.agents import DEFAULT_API_CONNECT_OPTIONS, APIConnectOptions, vad
 from livekit.agents.language import LanguageCode
@@ -34,14 +34,15 @@ from livekit.agents.voice.turn import TurnDetectionEvent
 from .client import (
     DEFAULT_URL,
     HOSTED_PREDICTION_TIMEOUT,
-    InvalidGatewayResponse,
     SAMPLE_RATE,
     SELF_HOSTED_PREDICTION_TIMEOUT,
     TURN_CLASSES,
     TURN_QUESTION,
+    InvalidGatewayResponse,
     assistant_text,
     decision_answer,
     http_session,
+    question_options,
     snippet,
     trim_leading_silence,
     wav16k,
@@ -137,6 +138,7 @@ class TurnDetector:
             delay on failure in client-controlled realtime sessions.
         background_vad: Optional local probability-producing VAD for guarded turns.
         http_session: ``aiohttp.ClientSession`` to reuse.
+        options: Custom answer text keyed by finished, not_finished, backchannel, hesitating.
         question_text: Override the prompt for the fixed four-way turn question.
         lang: Gateway language code. Defaults to ``en``.
     """
@@ -156,6 +158,7 @@ class TurnDetector:
         background_vad: vad.VAD | None = None,
         http_session: aiohttp.ClientSession | None = None,
         question_text: str | None = None,
+        options: Mapping[str, str] | None = None,
         lang: str = "en",
     ) -> None:
         api_url = api_url or os.environ.get("DUPLEXJEV_API_URL") or DEFAULT_URL
@@ -199,6 +202,8 @@ class TurnDetector:
             else question_text,
             "lang": lang,
         }
+        if options is not None:
+            self._question["options"] = question_options(TURN_CLASSES, options)
 
         self._model_name = "DuplexJev"
         self.last_answers: dict[str, Any] = {}

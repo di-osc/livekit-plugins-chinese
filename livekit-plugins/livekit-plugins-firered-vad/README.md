@@ -26,3 +26,5 @@ session = AgentSession(
 ## 完整示例
 
 在仓库根目录的 `.env` 中设置 `DASHSCOPE_API_KEY`，然后运行 `uv run --all-packages python examples/firered_vad.py console`。示例结合阿里云 STT、LLM 和 TTS，实现语音问答、停声提交和播报打断。[示例源码](https://github.com/di-osc/livekit-plugins-chinese/blob/main/examples/firered_vad.py)
+
+在创建检测流前设置 `detector.observe = callback`。回调接收 VAD 事件及语音开始帧的本地单调时钟时间。非起音事件或找不到对应帧时，时间为 `None`。未设置回调时不记录帧到达时间。

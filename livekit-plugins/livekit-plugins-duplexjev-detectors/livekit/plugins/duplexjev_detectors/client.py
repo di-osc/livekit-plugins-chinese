@@ -4,13 +4,12 @@ from __future__ import annotations
 
 import io
 import wave
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from typing import Any
 
 import aiohttp
 import numpy as np
-
 from livekit.agents import utils
 
 SAMPLE_RATE = 16000
@@ -47,6 +46,18 @@ HOSTED_PREDICTION_TIMEOUT = 4.0
 SELF_HOSTED_PREDICTION_TIMEOUT = 1.0
 # How much of each side of the exchange a log line keeps.
 SNIPPET_CHARS = 40
+
+
+def question_options(labels: Sequence[str], options: Mapping[str, str]) -> list[str]:
+    """Order gateway choices by semantic label, independent of mapping order."""
+    if not isinstance(options, Mapping) or set(options) != set(labels):
+        raise ValueError(f"options must contain exactly {', '.join(labels)}")
+    choices = [options[label] for label in labels]
+    if any(not isinstance(choice, str) or not choice.strip() for choice in choices):
+        raise ValueError("options must be non-empty strings")
+    if len({choice.strip() for choice in choices}) != len(labels):
+        raise ValueError("options must be distinct")
+    return choices
 
 
 def snippet(text: str, limit: int = SNIPPET_CHARS) -> str:

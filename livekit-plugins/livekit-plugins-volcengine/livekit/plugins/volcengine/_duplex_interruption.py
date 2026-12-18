@@ -33,6 +33,9 @@ class DuplexInterruption:
         self._input_duration = 0.0
         # Generation can finish well before playback. Keep only IDs, not PCM.
         self._responses: dict[str, str] = {}
+        self._cut_ids: dict[str, str] = {}
+        self._cut_requests: dict[str, str] = {}
+        self._retrieving: set[str] = set()
         self._truncate = truncate
         self._requests: deque[str] = deque(maxlen=16)
         self._retired: deque[str] = deque(maxlen=16)
@@ -168,6 +171,12 @@ class DuplexInterruption:
         remote = self._responses.pop(message_id, None)
         if not remote:
             return
+        if self._session.retrieve_truncated_text:
+            self._cut_ids[remote] = message_id
+            if len(self._cut_ids) > 2:
+                expired = next(iter(self._cut_ids))
+                self._cut_ids.pop(expired)
+                self._retrieving.discard(expired)
         if remote == self._unfinished:
             # A canceled ACK does not mean that the final history was written.
             # A truncate sent too early can be acknowledged and then overwritten.
@@ -184,6 +193,10 @@ class DuplexInterruption:
     def _send_truncate(self, remote: str, end_ms: int) -> None:
         event_id = utils.shortuuid("event_")
         self._requests.append(event_id)
+        if remote in self._cut_ids:
+            self._cut_requests[event_id] = remote
+            if len(self._cut_requests) > 16:
+                self._cut_requests.pop(next(iter(self._cut_requests)))
         self._session._send_json_event(
             {
                 "type": "conversation.item.truncate",
@@ -201,6 +214,7 @@ class DuplexInterruption:
         if request not in self._requests:
             return False
         self._requests.remove(request)
+        self._cut_requests.pop(request, None)
         self._truncate = False
         logger.warning(
             "SeedDuplex rejected history truncation, disabling it for this session"
@@ -208,12 +222,35 @@ class DuplexInterruption:
         return True
 
     def accept(self, kind: str, event: dict[str, Any]) -> bool:
+        if kind == "conversation.item.retrieved":
+            for row in event.get("items") or []:
+                remote = row.get("id")
+                if remote in self._retrieving and row.get("role") == "assistant":
+                    self._retrieving.remove(remote)
+                    message_id = self._cut_ids.pop(remote)
+                    text = "".join(
+                        p.get("text") or "" for p in row.get("content") or []
+                    )
+                    if text:
+                        self._session.emit(
+                            "volcengine_truncated_text", message_id, text
+                        )
         if kind == "conversation.item.truncated" and self._requests:
             request = event.get("event_id")
             if request in self._requests:
                 self._requests.remove(request)
             else:
-                self._requests.popleft()  # ACKs may only carry the server event ID.
+                request = self._requests.popleft()
+            remote = self._cut_requests.pop(request, None)
+            if remote is not None and remote in self._cut_ids:
+                self._retrieving.add(remote)
+                self._session._send_json_event(
+                    {
+                        "type": "conversation.item.retrieve",
+                        "event_id": utils.shortuuid("event_"),
+                        "items": [{"id": remote}],
+                    }
+                )
         if kind == "conversation.item.input_audio_transcription.started":
             if self._draining or self._session._current_item is None:
                 self._draining = None

@@ -1837,3 +1837,77 @@ def test_qwen_omni_realtime_defaults_and_rejects_audio_model() -> None:
             api_key="test",
             model="qwen-audio-3.0-realtime-plus",  # type: ignore[arg-type]
         )
+
+
+@pytest.mark.asyncio
+async def test_warmup_preserves_session_options_and_deletes_temporary_turn():
+    from livekit.plugins.aliyun import WarmupModel
+
+    active_ws, ws = _FakeWebSocket(), _FakeWebSocket()
+    http = _FakeHTTPSession(active_ws)
+    model = WarmupModel(QwenAudioRealtime(api_key="test", http_session=http))
+    session = model.session()
+    active = session._active
+    usage = []
+    generations = []
+    session.on("generation_created", generations.append)
+    try:
+        session.update_options(
+            max_history_turns=3,
+            voice="longanlingxin",
+            turn_detection={"type": "smart_turn"},
+        )
+        await session.update_instructions("hello")
+        await _initialize_qwen_session(active_ws, active)
+        http.ws = ws
+        session.start(warmup=True, on_usage=usage.append)
+        await _wait_until(lambda: len(model.native._sessions) == 2)
+        candidate = next(s for s in model.native._sessions if s is not active)
+        await _initialize_qwen_session(ws, candidate)
+        assert (
+            json.loads(ws.sent[0])["session"]
+            == active._create_session_update_event()["session"]
+        )
+        await _wait_until(lambda: "response.create" in _sent_event_types(ws))
+        user = next(
+            json.loads(e)["item"]
+            for e in ws.sent
+            if json.loads(e)["type"] == "conversation.item.create"
+        )
+        await _qwen_event(ws, "conversation.item.created", item=user)
+        await _qwen_event(ws, "response.created", response={"id": "warm"})
+        await _qwen_event(
+            ws,
+            "conversation.item.created",
+            item={
+                "id": "answer",
+                "role": "assistant",
+                "type": "message",
+                "content": [{"type": "audio", "transcript": "好"}],
+            },
+        )
+        await _qwen_event(
+            ws,
+            "response.audio.delta",
+            item_id="answer",
+            response_id="warm",
+            delta="AAAAAA==",
+        )
+        await _qwen_event(
+            ws, "response.done", response={"id": "warm", "status": "completed"}
+        )
+        await _wait_until(
+            lambda: _sent_event_types(ws).count("conversation.item.delete") == 2
+        )
+        await _qwen_event(ws, "conversation.item.deleted", item_id=user["id"])
+        assert session._active is active
+        await _qwen_event(ws, "conversation.item.deleted", item_id="answer")
+        await asyncio.wait_for(session._task, 1)
+        assert session._active is candidate and active._closing
+        assert candidate._opts.max_history_turns == 3
+        assert candidate._opts is not active._opts
+        assert not session.chat_ctx.items and not generations
+        assert usage == ["warm"]
+    finally:
+        await session.aclose()
+        await model.aclose()

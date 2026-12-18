@@ -166,3 +166,24 @@ async def test_packaged_model_processes_stereo_silence(plugin, resources_sha256)
         assert all(e.frames[0].sample_rate == 16000 for e in events)
     finally:
         await stream.aclose()
+
+
+@pytest.mark.asyncio
+async def test_firered_observer_tracks_onset(monkeypatch):
+    monkeypatch.setattr(
+        firered_vad.vad,
+        "FireRedVadModel",
+        type("TestModel", (), {"from_pretrained": staticmethod(lambda _: _Model())}),
+    )
+    detector = firered_vad.VAD.load(min_speech_duration=0.03, min_silence_duration=0.04)
+    observed = []
+    detector.observe = lambda ev, at: observed.append((ev, at))
+    stream = detector.stream()
+    try:
+        stream.push_frame(_frame(320))
+        stream.push_frame(_frame(640, 8000))
+        start = await _event(stream, vad.VADEventType.START_OF_SPEECH)
+        assert observed[-1][0] is start
+        assert observed[-1][1] is not None
+    finally:
+        await stream.aclose()

@@ -12,7 +12,6 @@ from weakref import WeakKeyDictionary
 import numpy as np
 import pytest
 from aiohttp import ClientSession, web
-
 from livekit import rtc
 from livekit.agents import (
     Agent,
@@ -23,17 +22,17 @@ from livekit.agents import (
     utils,
     vad,
 )
-from livekit.agents.voice.audio_recognition import AudioRecognition
-from livekit.agents.voice.endpointing import create_endpointing
-from livekit.agents.voice.agent_activity import AgentActivity
-from livekit.agents.voice.turn import (
-    _StreamingTurnDetector,
-    _StreamingTurnDetectorStream,
-)
 from livekit.agents.inference import (
     AgentSpeechStartedEvent,
     OverlapSpeechEndedEvent,
     OverlapSpeechStartedEvent,
+)
+from livekit.agents.voice.agent_activity import AgentActivity
+from livekit.agents.voice.audio_recognition import AudioRecognition
+from livekit.agents.voice.endpointing import create_endpointing
+from livekit.agents.voice.turn import (
+    _StreamingTurnDetector,
+    _StreamingTurnDetectorStream,
 )
 from livekit.plugins import duplexjev_detectors
 from livekit.plugins.duplexjev_detectors import interruption, turn_detector
@@ -213,11 +212,25 @@ def test_turn_audio_window_on_user_speech_resumption(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "prompt", [{}, {"lang": "zh", "question_text": "用户说完了吗？"}]
+    "prompt",
+    [
+        {},
+        {"lang": "zh", "question_text": "用户说完了吗？"},
+        {
+            "lang": "zh",
+            "question_text": "用户说完了吗？",
+            "options": {
+                "hesitating": "等一等",
+                "backchannel": "附和",
+                "finished": "说完",
+                "not_finished": "继续",
+            },
+        },
+    ],
 )
 async def test_predict_sends_audio_and_assistant_text(
     caplog: pytest.LogCaptureFixture,
-    prompt: dict[str, str],
+    prompt: dict,
 ) -> None:
     from livekit.plugins import duplexjev_detectors
 
@@ -226,7 +239,7 @@ async def test_predict_sends_audio_and_assistant_text(
     async def decide(request: web.Request) -> web.Response:
         body = await request.json()
         seen.append(body)
-        options = TURN_QUESTION["en"]["options"]
+        options = body["questions"][0]["options"]
         return web.json_response(
             {
                 "model": "DuplexJev-Fake",
@@ -286,9 +299,11 @@ async def test_predict_sends_audio_and_assistant_text(
         expected_question = {**TURN_QUESTION["en"]}
         if prompt:
             expected_question.update(text=prompt["question_text"], lang=prompt["lang"])
+        if "options" in prompt:
+            expected_question["options"] = ["说完", "继续", "附和", "等一等"]
         assert details.question == expected_question["text"]
         assert details.question_lang == expected_question["lang"]
-        assert details.answer == TURN_QUESTION["en"]["options"][0]
+        assert details.answer == expected_question["options"][0]
         assert details.turn_class == "finished"
         assert details.probability == pytest.approx(0.9)
         assert details.outcome == "predicted"
@@ -300,10 +315,10 @@ async def test_predict_sends_audio_and_assistant_text(
         }
         assert answers[-1] == {
             "turn": {
-                "answer": TURN_QUESTION["en"]["options"][0],
+                "answer": expected_question["options"][0],
                 "probs": {
-                    TURN_QUESTION["en"]["options"][0]: 0.8,
-                    TURN_QUESTION["en"]["options"][2]: 0.1,
+                    expected_question["options"][0]: 0.8,
+                    expected_question["options"][2]: 0.1,
                 },
             }
         }
@@ -624,11 +639,20 @@ async def test_turn_handling_configures_duplexjev(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "prompt", [{}, {"lang": "zh", "question_text": "用户想打断吗？"}]
+    "prompt",
+    [
+        {},
+        {"lang": "zh", "question_text": "用户想打断吗？"},
+        {
+            "lang": "zh",
+            "question_text": "用户想打断吗？",
+            "options": {"no": "附和", "yes": "打断"},
+        },
+    ],
 )
 async def test_barge_in_sends_one_question(
     caplog: pytest.LogCaptureFixture,
-    prompt: dict[str, str],
+    prompt: dict,
 ) -> None:
     from livekit.plugins import duplexjev_detectors
 
@@ -636,9 +660,10 @@ async def test_barge_in_sends_one_question(
 
     async def decide(request: web.Request) -> web.Response:
         seen.append(await request.json())
+        yes = seen[-1]["questions"][0]["options"][0]
         return web.json_response(
             {
-                "answers": {"barge_in": {"answer": "yes", "probs": {"yes": 0.8}}},
+                "answers": {"barge_in": {"answer": yes, "probs": {yes: 0.8}}},
                 "ms": 30,
             }
         )
@@ -653,8 +678,10 @@ async def test_barge_in_sends_one_question(
         expected_question = {**BARGE_IN_QUESTION}
         if prompt:
             expected_question.update(text=prompt["question_text"], lang=prompt["lang"])
+        if "options" in prompt:
+            expected_question["options"] = ["打断", "附和"]
         result = await detector.classify(np.full(800, 8000, np.int16))
-        assert result == (0.8, "yes", 30)
+        assert result == (0.8, expected_question["options"][0], 30)
         assert seen[0]["lang"] == expected_question["lang"]
         assert seen[0]["assistant_said"] == "我先说完"
         assert seen[0]["questions"] == [expected_question]
@@ -1699,3 +1726,22 @@ async def test_native_realtime_overlap(restore_resolver, fail):
         detector.classify.assert_awaited_once()
     finally:
         await recognition._aclose()
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {},
+        {"yes": "打断", "no": " "},
+        {"yes": "同", "no": "同"},
+        {"yes": "是", "no": "否", "other": "未知"},
+    ],
+)
+def test_invalid_answer_options(options):
+    from livekit.plugins import duplexjev_detectors
+
+    turn = duplexjev_detectors.TurnDetector()
+    with pytest.raises(ValueError, match="options"):
+        duplexjev_detectors.InterruptionDetector(turn, options=options)
+    with pytest.raises(ValueError, match="options"):
+        duplexjev_detectors.TurnDetector(options=options)

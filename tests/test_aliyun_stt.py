@@ -222,3 +222,23 @@ def test_default_model_uses_precompiled_vocabulary() -> None:
 def test_default_model_rejects_immediate_vocabulary() -> None:
     with pytest.raises(ValueError, match="unsupported for 'paraformer-realtime-v2'"):
         STT(api_key="test", vocabulary={"祺元项目": 4})
+
+
+@pytest.mark.asyncio
+async def test_usage_deduplicated_with_final_update():
+    ws = _FakeWS()
+    received = []
+    async with _stream(ws) as stream:
+        stream._stt.on_usage = lambda *args: received.append(args)
+        ws.event("task-started")
+        stream.end_input()
+        await asyncio.wait_for(ws.finish_sent.wait(), 2)
+        for _ in range(2):
+            ws.event(
+                "result-generated",
+                output={"usage": {"input_tokens": 3, "output_tokens": 1}},
+            )
+        ws.event("task-finished", usage={"input_tokens": 4, "output_tokens": 2})
+        assert [e async for e in stream] == []
+    assert [(i, o) for _, i, o in received] == [(3, 1), (4, 2)]
+    assert received[0][0] == received[1][0]

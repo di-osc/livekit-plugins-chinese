@@ -237,6 +237,11 @@ class _AudioPacer:
     """Follow the PCM timeline without bursting after a blocked write."""
 
     pending: int = 0
+    backlog: float = 0.0
+    sent: float = 0.0
+    writes: deque[tuple[float, float, float]] = field(
+        default_factory=lambda: deque(maxlen=500)
+    )
     due: float = 0.0
     last_write: float | None = None
 
@@ -248,6 +253,7 @@ class _AudioPacer:
         ):
             self.due = now
         self.pending += 1
+        self.backlog += duration
 
     def delay(self, now: float, duration: float) -> float:
         # Recover at most 5 ms per 20 ms packet, even after a slow handshake.
@@ -260,6 +266,10 @@ class _AudioPacer:
         self.last_write = now
         self.due += duration
         self.pending -= 1
+        self.backlog = max(0.0, self.backlog - duration) if self.pending else 0.0
+        start = self.sent
+        self.sent += duration
+        self.writes.append((start, self.sent, now))
 
 
 @dataclass
@@ -376,6 +386,9 @@ class _SeedModel(llm.RealtimeModel):
         session = self._agent_session() if self._agent_session else None
         return session.current_speech if session is not None else None
 
+    def on_playout_interrupted(self, speech: SpeechHandle, reason: str) -> None:
+        """Override to record the provider event that stopped a local handle."""
+
     def _stop_interrupted_playout(
         self, interrupted: SpeechHandle | None, *, reason: str = "input_speech_started"
     ) -> bool:
@@ -389,6 +402,7 @@ class _SeedModel(llm.RealtimeModel):
         ):
             # Interrupt only this local handle. The provider is already taking the new turn.
             speech.interrupt(source="audio_activity")
+            self.on_playout_interrupted(speech, reason)
             logger.info(
                 "Volcengine barge-in stopped local playout",
                 extra={"speech_id": speech.id, "model": self.model, "reason": reason},
@@ -497,9 +511,13 @@ class SeedDuplex(_SeedModel):
 
     def session(self, *, turn_detection_disabled: bool = False) -> RealtimeSession:
         # LiveKit passes this keyword even though SeedDuplex owns turn detection.
-        sess = RealtimeSession(self, turn_detection_disabled=turn_detection_disabled)
+        sess = self.create_session(turn_detection_disabled=turn_detection_disabled)
         self._sessions.add(sess)
         return sess
+
+    def create_session(self, *, turn_detection_disabled: bool) -> RealtimeSession:
+        """Session factory for subclasses. The model owns the returned connection."""
+        return RealtimeSession(self, turn_detection_disabled=turn_detection_disabled)
 
 
 class RealtimeModel(SeedDuplex):
@@ -582,6 +600,9 @@ class RealtimeSession(llm.RealtimeSession):
         self._tools = llm.ToolContext.empty()
         self._msg_ch = utils.aio.Chan[rtc.AudioFrame | dict]()
         self._audio_pacer = _AudioPacer()
+        self.server_ready = False
+        self.retrieve_truncated_text = False
+        self._voice_target: str | None = None
         self._input_resampler: rtc.AudioResampler | None = None
         self.session_id = str(uuid.uuid4())
 
@@ -629,6 +650,83 @@ class RealtimeSession(llm.RealtimeSession):
             self._main_task(), name=f"{type(realtime_model).__name__}._main_task"
         )
 
+    @property
+    def uplink_backlog(self) -> float:
+        """Seconds of queued PCM, including the current write."""
+        return self._audio_pacer.backlog
+
+    def audio_sent_at(self, position: float) -> float | None:
+        """Monotonic time of the completed write containing this input position."""
+        for start, end, stamp in reversed(self._audio_pacer.writes):
+            if start < position - 1e-6 <= end:
+                return stamp
+        return None
+
+    def mark_voice_start(self) -> None:
+        """Capture the playout candidate when using an external voice detector."""
+        playing = self._playing_audio
+        self._voice_target = None
+        if playing and self._duplex:
+            speech, item = playing
+            if (
+                speech
+                and speech is self._realtime_model._current_speech
+                and speech.allow_interruptions
+                and item.response_id
+            ):
+                self._voice_target = item.message_id
+
+    def confirm_voice_interruption(self) -> None:
+        """Interrupt only the reply still playing since mark_voice_start()."""
+        target, self._voice_target = self._voice_target, None
+        if (
+            not target
+            or not self._duplex
+            or not self._playing_audio
+            or self._msg_ch.closed
+        ):
+            return
+        speech, item = self._playing_audio
+        if (
+            item.message_id != target
+            or speech is None
+            or speech is not self._realtime_model._current_speech
+            or speech.interrupted
+            or speech.done()
+            or not speech.allow_interruptions
+        ):
+            return
+        self._interrupt_local_playout(speech, reason="input_speech_started")
+        if speech.interrupted:
+            self._duplex.cancel(item)
+
+    def append_assistant_message(self, message_id: str, text: str) -> None:
+        """Append already played assistant audio as text without generating a reply."""
+        if not text or self._msg_ch.closed or self._main_atask.done():
+            return
+        # SeedDuplex 1.2.6.1 单发 assistant 不入库。空 user 只在协议内
+        # 与助手消息组成完整一轮，不能拆成两次发送或写进本地历史。
+        self.send_event(
+            {
+                "type": "conversation.item.create",
+                "event_id": utils.shortuuid("event_"),
+                "items": [
+                    {
+                        "id": utils.shortuuid("item_"),
+                        "type": "message",
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": ""}],
+                    },
+                    {
+                        "id": message_id,
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "input_text", "text": text}],
+                    },
+                ],
+            }
+        )
+
     def send_event(self, event: rtc.AudioFrame | dict) -> None:
         with contextlib.suppress(utils.aio.channel.ChanClosed):
             self._msg_ch.send_nowait(event)
@@ -657,6 +755,7 @@ class RealtimeSession(llm.RealtimeSession):
             self._emit_error(e, recoverable=False)
             raise
         finally:
+            self.server_ready = False
             self._close_generation()
             try:
                 if ws_conn is not None:
@@ -754,6 +853,7 @@ class RealtimeSession(llm.RealtimeSession):
                 }
             )
 
+        self.server_ready = not self._msg_ch.closed
         self._on_session_ready(ws_conn)
         session_closed = asyncio.Event()
 
@@ -774,6 +874,12 @@ class RealtimeSession(llm.RealtimeSession):
                     return
                 if not self._accept_response_data(kind, event):
                     continue
+                if kind in (
+                    "conversation.item.input_audio_transcription.started",
+                    "conversation.item.input_audio_transcription.completed",
+                    "conversation.item.input_audio_transcription.failed",
+                ):
+                    self.emit("volcengine_turn_event", kind)
                 if kind == "conversation.item.input_audio_transcription.started":
                     item_id = str(event.get("item_id") or utils.shortuuid("item_"))
                     self._input_transcripts[item_id] = ""
@@ -823,6 +929,17 @@ class RealtimeSession(llm.RealtimeSession):
                         self._current_generation._first_token_timestamp = time.time()
                     data = base64.b64decode(event.get("delta", ""))
                     if data:
+                        if (
+                            not self._current_generation.received_audio
+                            and not self._current_item.audio_discarded
+                        ):
+                            self.emit(
+                                "volcengine_first_audio",
+                                self._current_item.message_id,
+                                self._current_generation_event.user_initiated,
+                                self._current_item.message_id
+                                == self._message_at_asr_start,
+                            )
                         self._current_generation.received_audio = True
                         if self._duplex and self._reply.response:
                             self._duplex.remember(
@@ -939,6 +1056,7 @@ class RealtimeSession(llm.RealtimeSession):
         if previous and kind == "response.canceled":
             if self._reply.response or self._reply.question:
                 self._replaced.append(self._reply)
+            self.emit("volcengine_turn_event", kind)
             self._replace_duplex_reply(canceled=True)
             return False
 
@@ -1475,6 +1593,7 @@ class RealtimeSession(llm.RealtimeSession):
             self._duplex.truncate(message_id, audio_end_ms)
 
     async def aclose(self) -> None:
+        self.server_ready = False
         self._send_json_event(
             {"type": "session.close", "event_id": utils.shortuuid("event_")}
         )

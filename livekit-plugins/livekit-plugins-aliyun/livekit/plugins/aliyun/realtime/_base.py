@@ -770,7 +770,14 @@ class _QwenRealtimeModel(llm.RealtimeModel):
 
     def session(self, *, turn_detection_disabled: bool = False) -> RealtimeSession:
         """Create and track a new independent realtime conversation session."""
-        session = RealtimeSession(self, turn_detection_disabled=turn_detection_disabled)
+        return self._new_session(self._opts, turn_detection_disabled=turn_detection_disabled)
+
+    def _new_session(
+        self, options: _RealtimeOptions, *, turn_detection_disabled: bool = False
+    ) -> RealtimeSession:
+        session = RealtimeSession(
+            self, turn_detection_disabled=turn_detection_disabled, _options=options
+        )
         self._sessions.add(session)
         return session
 
@@ -800,6 +807,7 @@ class RealtimeSession(
         realtime_model: _QwenRealtimeModel,
         *,
         turn_detection_disabled: bool = False,
+        _options: _RealtimeOptions | None = None,
     ) -> None:
         """Create and immediately start one Qwen WebSocket session.
 
@@ -818,11 +826,12 @@ class RealtimeSession(
         super().__init__(realtime_model)
         self._realtime_model: _QwenRealtimeModel = realtime_model
         self._turn_detection_disabled = turn_detection_disabled
-        self._opts: _RealtimeOptions = replace(
-            realtime_model._opts,
-            turn_detection=(
-                None if turn_detection_disabled else realtime_model._opts.turn_detection
-            ),
+        options = _options or realtime_model._opts
+        self._opts = replace(
+            options,
+            turn_detection=None
+            if turn_detection_disabled
+            else copy.deepcopy(options.turn_detection),
         )
         self._tools: llm.ToolContext = llm.ToolContext.empty()
         self._chat_ctx: llm.ChatContext = llm.ChatContext.empty()

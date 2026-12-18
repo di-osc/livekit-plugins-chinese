@@ -167,4 +167,17 @@ DEBUG 日志保留提示词、各选项概率、请求编号和上下文，可�
 | `question_text` | 内置英文问题 | 用户是否正在打断的判定文案 |
 | `lang` | `en` | 发给网关的语言代码，例如 `zh` |
 
-配置自定义文案时可同时传入 `question_text` 和 `lang`。例如用 `InterruptionDetector(turn, question_text="用户想打断助手还是只在附和？", lang="zh")`，再传给 `interruption_options(detector=...)`。回合检测保留 `turn` 的四种分类，打断检测保留 `barge_in` 的 yes/no 选项。
+通过 `question_text` 自定义问题，通过 `options` 自定义各分类的答案文案。省略 `options` 时保留英文选项。传入时必须包含全部分类，文案不能为空或重复，键的顺序不限。回调中的原始答案使用自定义文案，内部分类和概率计算保持不变。
+
+```python
+turn = duplexjev_detectors.TurnDetector(
+    lang="zh",
+    question_text="用户说完了吗？",
+    options={"finished": "说完了", "not_finished": "还在说",
+             "backchannel": "只是在附和", "hesitating": "正在犹豫或要求等待"},
+)
+interrupt = duplexjev_detectors.InterruptionDetector(
+    turn, lang="zh", question_text="用户想打断助手吗？",
+    options={"yes": "想打断", "no": "不想打断"},
+)
+```

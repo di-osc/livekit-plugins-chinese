@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import List
 
@@ -24,10 +24,12 @@ from livekit.agents.types import (
 from .log import logger
 
 
-_IMMEDIATE_VOCABULARY_MODELS = frozenset({
-    "qwen-audio-3.0-asr-flash-streaming",
-    "qwen-audio-3.1-asr-flash-streaming",
-})
+_IMMEDIATE_VOCABULARY_MODELS = frozenset(
+    {
+        "qwen-audio-3.0-asr-flash-streaming",
+        "qwen-audio-3.1-asr-flash-streaming",
+    }
+)
 
 
 @dataclass
@@ -124,6 +126,9 @@ def _timestamp(value: int | float | None) -> float:
 
 
 class STT(stt.STT):
+    # Cumulative input and output token counts per recognition task.
+    on_usage: Callable[[str, int, int], None] | None = None
+
     def __init__(
         self,
         *,
@@ -287,6 +292,7 @@ class SpeechStream(stt.SpeechStream):
                 _started: asyncio.Event = started,
             ):
                 nonlocal closing_ws
+                last_usage = None
                 while True:
                     msg = await ws.receive()
                     if msg.type in (
@@ -309,12 +315,35 @@ class SpeechStream(stt.SpeechStream):
                         logger.exception("failed to process message")
                         continue
 
+                    if self._stt.on_usage and event in (
+                        "result-generated",
+                        "task-finished",
+                    ):
+                        # 每个任务返回累计 token，同一读数只通知一次，重连后另计。
+                        try:
+                            payload = data.get("payload") or {}
+                            usage = (
+                                payload.get("usage")
+                                or (payload.get("output") or {}).get("usage")
+                                or {}
+                            )
+                            counts = (
+                                usage.get("input_tokens"),
+                                usage.get("output_tokens"),
+                            )
+                            if counts != last_usage and all(
+                                type(n) is int and n >= 0 for n in counts
+                            ):
+                                self._stt.on_usage(task_id, *counts)
+                                last_usage = counts
+                        except Exception as exc:  # noqa: BLE001
+                            logger.debug("识别用量不可用 (%s)", type(exc).__name__)
                     if event == "task-started":
                         _started.set()
                     elif event == "task-failed":
                         _started.set()
                         raise APIStatusError(
-                            message=f"stt task failed: {data}",
+                            message=f"stt task failed: {data['header'].get('error_code')}",
                             retryable=True,
                         )
                     elif event == "task-finished":

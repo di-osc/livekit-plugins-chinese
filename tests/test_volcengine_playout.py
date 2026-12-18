@@ -19,6 +19,7 @@ class Provider:
         self.sent = []
         self.tool_results = asyncio.Queue()
         self.cuts = asyncio.Queue()
+        self.retrieves = asyncio.Queue()
         self.sessions = []
 
     def emit(self, kind, **fields):
@@ -32,6 +33,8 @@ class Provider:
             self.sessions.append(event["session"])
         if kind == "conversation.item.truncate":
             self.cuts.put_nowait(event)
+        if kind == "conversation.item.retrieve":
+            self.retrieves.put_nowait(event)
         if kind == "session.create":
             self.emit("session.created")
         elif kind == "conversation.item.create":
@@ -126,6 +129,7 @@ class VoiceDetector:
         "disabled",
         "text_before_audio",
         "no_start_events",
+        "external",
     ],
 )
 async def test_seed_duplex_interrupt_and_truncate(monkeypatch, boundary):
@@ -138,7 +142,7 @@ async def test_seed_duplex_interrupt_and_truncate(monkeypatch, boundary):
     detector = VoiceDetector()
     model = volcengine.SeedDuplex(
         api_key="test",
-        interruption_vad=detector,
+        interruption_vad=None if boundary == "external" else detector,
         message_truncation=boundary != "disabled",
     )
     session = AgentSession(llm=model, turn_handling={"turn_detection": "realtime_llm"})
@@ -178,14 +182,27 @@ async def test_seed_duplex_interrupt_and_truncate(monkeypatch, boundary):
         mid = rt._playing_audio[1].message_id
         assert mid != "old"
         rt.push_audio(rtc.AudioFrame.create(24000, 1, 480))
-        assert detector.frames == 1
-        detector.emit(vad.VADEventType.START_OF_SPEECH, 0.064)
-        detector.emit(vad.VADEventType.INFERENCE_DONE, 0.16, 0.01)
-        detector.emit(vad.VADEventType.END_OF_SPEECH, 0.2)
-        await asyncio.sleep(0)
-        assert not first.interrupted
-        detector.emit(vad.VADEventType.START_OF_SPEECH, 0.064)
-        detector.emit(vad.VADEventType.INFERENCE_DONE, 0.16)
+        assert rt.server_ready
+        if boundary == "external":
+            texts = []
+            rt.retrieve_truncated_text = True
+            rt.on(
+                "volcengine_truncated_text", lambda mid, text: texts.append((mid, text))
+            )
+            rt.confirm_voice_interruption()
+            assert not first.interrupted
+            rt.mark_voice_start()
+            rt.confirm_voice_interruption()
+            rt.confirm_voice_interruption()
+        else:
+            assert detector.frames == 1
+            detector.emit(vad.VADEventType.START_OF_SPEECH, 0.064)
+            detector.emit(vad.VADEventType.INFERENCE_DONE, 0.16, 0.01)
+            detector.emit(vad.VADEventType.END_OF_SPEECH, 0.2)
+            await asyncio.sleep(0)
+            assert not first.interrupted
+            detector.emit(vad.VADEventType.START_OF_SPEECH, 0.064)
+            detector.emit(vad.VADEventType.INFERENCE_DONE, 0.16)
         await asyncio.wait_for(first.wait_for_playout(), 2)
         assert first.interrupted and speaker.cleared.is_set()
         assert provider.sent.count("response.cancel") == (
@@ -205,7 +222,22 @@ async def test_seed_duplex_interrupt_and_truncate(monkeypatch, boundary):
             assert cut["item_id"] == "old"
             assert cut["audio_end_ms"] == 20 and cut["content_index"] == 0
             rt.truncate(message_id=mid, modalities=["audio"], audio_end_ms=1)
+            assert provider.retrieves.empty()
+            if boundary == "external":
+                row = {
+                    "id": "old",
+                    "role": "assistant",
+                    "content": [{"text": "完整回复"}],
+                }
+                emit("conversation.item.retrieved", items=[row])
             emit("conversation.item.truncated")
+            if boundary == "external":
+                request = await asyncio.wait_for(provider.retrieves.get(), 2)
+                assert request["items"] == [{"id": "old"}]
+                assert not texts
+                cut_row = {**row, "content": [{"text": "已播"}]}
+                for _ in range(2):
+                    emit("conversation.item.retrieved", items=[cut_row])
         emit(
             "conversation.item.input_audio_transcription.completed",
             item_id="next",
@@ -240,7 +272,12 @@ async def test_seed_duplex_interrupt_and_truncate(monkeypatch, boundary):
     finally:
         await session.aclose()
         await model.aclose()
-    assert detector.closed
+    assert not rt.server_ready
+    if boundary == "external":
+        assert texts == [(mid, "已播")]
+    else:
+        assert detector.closed
+        assert provider.retrieves.empty()
 
 
 def test_seed_duplex_voice_options():
@@ -772,3 +809,26 @@ async def test_duplex_playback_position_before_response_done(
         assert "response.cancel" not in provider.sent
     finally:
         await rt.aclose()
+
+
+@pytest.mark.asyncio
+async def test_seed_duplex_disconnect_clears_ready(monkeypatch):
+    provider = Provider()
+    ready = asyncio.Event()
+
+    async def connect(_session):
+        return provider
+
+    monkeypatch.setattr(RealtimeSession, "_create_ws_conn", connect)
+    monkeypatch.setattr(RealtimeSession, "_on_session_ready", lambda *_: ready.set())
+    model = volcengine.SeedDuplex(api_key="test")
+    rt = model.session()
+    try:
+        assert not rt.server_ready
+        await asyncio.wait_for(ready.wait(), 2)
+        assert rt.server_ready
+        await provider.close()
+        await asyncio.wait_for(rt._main_atask, 2)
+        assert not rt.server_ready
+    finally:
+        await model.aclose()

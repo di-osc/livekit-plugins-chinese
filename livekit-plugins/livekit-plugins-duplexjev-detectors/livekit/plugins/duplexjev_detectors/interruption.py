@@ -18,21 +18,20 @@ from weakref import WeakKeyDictionary, ref
 
 import aiohttp
 import numpy as np
-
 from livekit import rtc
 from livekit.agents import (
-    APIConnectOptions,
     AgentSession,
+    APIConnectOptions,
     InterruptionOptions,
     inference,
     llm,
     vad,
 )
 from livekit.agents.inference import (
-    OverlappingSpeechEvent,
     AgentSpeechEndedEvent,
     AgentSpeechStartedEvent,
     InterruptionDataFrameType,
+    OverlappingSpeechEvent,
     OverlapSpeechEndedEvent,
     OverlapSpeechStartedEvent,
 )
@@ -50,18 +49,19 @@ from .client import (
     InvalidGatewayResponse,
     decision_answer,
     http_session,
+    question_options,
     snippet,
     wav16k,
 )
 from .log import logger
 from .turn_detector import (
+    _BACKGROUND_MAX_PROBABILITY,
     TurnDecision,
     TurnDetector,
     TurnDetectorStream,
-    _BACKGROUND_MAX_PROBABILITY,
     _ClassifiedTurnEvent,
-    _speech_evidence,
     _current_turn_id,
+    _speech_evidence,
 )
 
 # The hosted gateway is one shot and often takes 2–3 s. Ask after a short
@@ -87,6 +87,7 @@ class InterruptionDetector(inference.InterruptionDetector):
     Args:
         turn_detector: Supplies the gateway, timeout, and conversation context.
         threshold: Minimum P(yes) for an interruption.
+        options: Custom answer text keyed by yes and no.
         question_text: Override the prompt for the fixed yes/no question.
         lang: Gateway language code. Defaults to ``en``.
     """
@@ -97,6 +98,7 @@ class InterruptionDetector(inference.InterruptionDetector):
         *,
         threshold: float = 0.5,
         question_text: str | None = None,
+        options: Mapping[str, str] | None = None,
         lang: str = "en",
     ) -> None:
         super().__init__()
@@ -115,6 +117,8 @@ class InterruptionDetector(inference.InterruptionDetector):
             else question_text,
             "lang": lang,
         }
+        if options is not None:
+            self._question["options"] = question_options(("yes", "no"), options)
 
     @property
     def model(self) -> str:
@@ -157,11 +161,12 @@ class InterruptionDetector(inference.InterruptionDetector):
                 )
             data = await resp.json()
         answer, scores = decision_answer(data, self._question)
-        if "yes" not in scores:
+        yes_option = self._question["options"][0]
+        if yes_option not in scores:
             raise InvalidGatewayResponse("missing yes probability for barge_in")
         server_ms = data.get("ms")
         return (
-            scores["yes"],
+            scores[yes_option],
             answer["answer"],
             float(server_ms) if server_ms is not None else None,
         )

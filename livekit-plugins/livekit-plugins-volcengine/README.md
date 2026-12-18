@@ -48,3 +48,7 @@ SeedDuplex 语音输出默认使用 LiveKit 回报的播放进度截断被打断
 [Seed-Realtime 文档](https://di-osc.github.io/livekit-plugins-chinese/plugins/volcengine#seed-realtime)。
 
 📚 完整文档：[https://di-osc.github.io/livekit-plugins-chinese/plugins/volcengine](https://di-osc.github.io/livekit-plugins-chinese/plugins/volcengine)
+
+双向流式合成使用 `SeedTTS(api_key=..., voice=...)`，默认音色为开朗弟弟。可将 `prepare_reply` 注册到会话的 `speech_created` 事件，生成回复时提前连接。
+
+SeedDuplex 会话通过 `uplink_backlog` 和 `audio_sent_at(position)` 提供排队时长与单调时钟写入时间。已有外部检测器时，用 `mark_voice_start()` 记录起音时正在播放的回复，再用 `confirm_voice_interruption()` 确认打断。设置 `retrieve_truncated_text = True` 后，插件收到截断确认才查询该条回复，并通过 `volcengine_truncated_text` 事件发送本地消息 ID 和已播文本。

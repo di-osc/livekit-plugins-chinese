@@ -3,6 +3,7 @@ from .stt import STT
 from .tts import TTS
 from .realtime import RealtimeModel, SeedDuplex
 from .seed_realtime import SeedRealtime
+from .seed_tts import SeedTTS
 from .version import __version__
 
 __all__ = [
@@ -12,6 +13,7 @@ __all__ = [
     "SeedDuplex",
     "SeedRealtime",
     "RealtimeModel",
+    "SeedTTS",
     "__version__",
 ]
 
