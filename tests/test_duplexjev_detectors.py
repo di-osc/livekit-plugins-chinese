@@ -14,7 +14,15 @@ import pytest
 from aiohttp import ClientSession, web
 
 from livekit import rtc
-from livekit.agents import Agent, AgentSession, TurnHandlingOptions, llm, utils, vad
+from livekit.agents import (
+    Agent,
+    AgentSession,
+    TurnHandlingOptions,
+    inference,
+    llm,
+    utils,
+    vad,
+)
 from livekit.agents.voice.audio_recognition import AudioRecognition
 from livekit.agents.voice.endpointing import create_endpointing
 from livekit.agents.voice.agent_activity import AgentActivity
@@ -22,10 +30,10 @@ from livekit.agents.voice.turn import (
     _StreamingTurnDetector,
     _StreamingTurnDetectorStream,
 )
-from livekit.agents.inference.interruption import (
-    _AgentSpeechStartedSentinel,
-    _OverlapSpeechEndedSentinel,
-    _OverlapSpeechStartedSentinel,
+from livekit.agents.inference import (
+    AgentSpeechStartedEvent,
+    OverlapSpeechEndedEvent,
+    OverlapSpeechStartedEvent,
 )
 from livekit.plugins import duplexjev_detectors
 from livekit.plugins.duplexjev_detectors import interruption, turn_detector
@@ -351,21 +359,25 @@ async def test_missing_gateway_probabilities_use_fallback(caplog) -> None:
     runner, url = await _serve(decide)
     turn = duplexjev_detectors.TurnDetector(api_url=url, fallback_probability=0.8)
     turn_stream = turn.stream()
-    interruption_stream = duplexjev_detectors.InterruptionDetector(turn).stream()
+    detector = duplexjev_detectors.InterruptionDetector(turn)
+    errors = asyncio.Queue()
+    detector.on("error", errors.put_nowait)
+    interruption_stream = detector.stream()
     try:
         turn_stream.push_audio(_pcm(0.4))
         event = await asyncio.wait_for(turn_stream.predict(), 1)
         assert event.end_of_turn_probability == 0.8
         assert turn.last_turn_class is None
 
-        interruption_stream.push_frame(_AgentSpeechStartedSentinel())
+        interruption_stream.push_frame(AgentSpeechStartedEvent())
         interruption_stream.push_frame(_pcm(0.4))
         interruption_stream.push_frame(
-            _OverlapSpeechStartedSentinel(speech_duration=0.4, started_at=1.0)
+            OverlapSpeechStartedEvent(speech_duration=0.4, started_at=1.0)
         )
-        event = await asyncio.wait_for(anext(interruption_stream), 1)
-        assert isinstance(event, interruption._VADFallback)
-        assert not event.is_interruption
+        error = await asyncio.wait_for(errors.get(), 1)
+        assert isinstance(error, inference.InterruptionDetectionError)
+        assert not error.recoverable
+        assert str(error.error) == "invalid_response"
         [turn_log, interruption_log] = [
             record
             for record in caplog.records
@@ -455,11 +467,9 @@ async def test_interruption_stream_reports_barge_in(
     detector.classify = classify  # type: ignore[method-assign]
     caplog.set_level(logging.DEBUG, logger="livekit.plugins.duplexjev_detectors")
     stream = detector.stream()
-    stream.push_frame(_AgentSpeechStartedSentinel())
+    stream.push_frame(AgentSpeechStartedEvent())
     stream.push_frame(_pcm(0.4))
-    stream.push_frame(
-        _OverlapSpeechStartedSentinel(speech_duration=0.4, started_at=0.0)
-    )
+    stream.push_frame(OverlapSpeechStartedEvent(speech_duration=0.4, started_at=0.0))
     event = await asyncio.wait_for(anext(stream), 2)
     assert event.is_interruption
     assert event.probability == pytest.approx(0.8)
@@ -651,9 +661,9 @@ async def test_barge_in_sends_one_question(
 
         stream = detector.stream()
         try:
-            stream.push_frame(_AgentSpeechStartedSentinel())
+            stream.push_frame(AgentSpeechStartedEvent())
             stream.push_frame(
-                _OverlapSpeechStartedSentinel(speech_duration=0.0, started_at=1.0)
+                OverlapSpeechStartedEvent(speech_duration=0.0, started_at=1.0)
             )
             await asyncio.sleep(0)
             turn.set_assistant_said("新上下文")
@@ -709,6 +719,7 @@ def _realtime_activity(
     skip_backchannel: bool = False,
     turn: duplexjev_detectors.TurnDetector | None = None,
     interruption_mode: str | None = None,
+    native: bool = False,
 ):
     model = llm.RealtimeModel(
         capabilities=llm.RealtimeCapabilities(
@@ -729,7 +740,13 @@ def _realtime_activity(
         turn_handling={
             "turn_detection": mode,
             "endpointing": {"min_delay": 0.01},
-            "interruption": duplexjev_detectors.interruption_options(
+            "interruption": {
+                "mode": detector,
+                "backchannel_boundary": (0.0, 0.0),
+                "resume_false_interruption": False,
+            }
+            if native
+            else duplexjev_detectors.interruption_options(
                 detector=detector,
                 preserve_backchannel_audio=preserve,
                 skip_reply_on_backchannel=skip_backchannel,
@@ -1412,8 +1429,8 @@ async def test_overlap_negative_must_cover_vad_end(
     monkeypatch.setattr(detector, "classify", classify)
     stream = detector.stream()
     try:
-        stream.push_frame(_AgentSpeechStartedSentinel())
-        stream.push_frame(_OverlapSpeechStartedSentinel(0, 0.0))
+        stream.push_frame(AgentSpeechStartedEvent())
+        stream.push_frame(OverlapSpeechStartedEvent(0, 0.0))
         stream.push_frame(_pcm(0.3, 0))
         await asyncio.wait_for(started.wait(), 1)
         if not end_during_prediction:
@@ -1422,7 +1439,7 @@ async def test_overlap_negative_must_cover_vad_end(
         if voiced_tail:
             stream.push_frame(_pcm(0.15, 8000))
         stream.push_frame(_pcm(0.2, 0))  # VAD backdates the end past this silence.
-        stream.push_frame(_OverlapSpeechEndedSentinel(0.45 if voiced_tail else 0.3))
+        stream.push_frame(OverlapSpeechEndedEvent(0.45 if voiced_tail else 0.3))
         await asyncio.sleep(0)
         release.set()
         event = await asyncio.wait_for(anext(stream), 1)
@@ -1465,12 +1482,12 @@ async def test_final_overlap_prediction_inherits_active_deadline(monkeypatch):
         detector, pending_overlap=lambda _: pending
     )
     try:
-        stream.push_frame(_AgentSpeechStartedSentinel())
-        stream.push_frame(_OverlapSpeechStartedSentinel(0, 0))
+        stream.push_frame(AgentSpeechStartedEvent())
+        stream.push_frame(OverlapSpeechStartedEvent(0, 0))
         stream.push_frame(_pcm(0.3))
         await asyncio.wait_for(entered.wait(), 1)
         stream.push_frame(_pcm(0.15))
-        stream.push_frame(_OverlapSpeechEndedSentinel(0.45))
+        stream.push_frame(OverlapSpeechEndedEvent(0.45))
         await asyncio.sleep(0)
         release.set()
         event = await asyncio.wait_for(anext(stream), 1)
@@ -1497,18 +1514,20 @@ async def test_stalled_acoustic_recheck_falls_back_once(monkeypatch, restore_res
         finally:
             cancelled.set()
 
+    errors = asyncio.Queue()
+    detector.on("error", errors.put_nowait)
     monkeypatch.setattr(interruption, "_speech_evidence", stalled)
     classify = AsyncMock()
     monkeypatch.setattr(detector, "classify", classify)
     stream = detector.stream()
     try:
-        stream.push_frame(_AgentSpeechStartedSentinel())
-        stream.push_frame(_OverlapSpeechStartedSentinel(0, 0.0))
+        stream.push_frame(AgentSpeechStartedEvent())
+        stream.push_frame(OverlapSpeechStartedEvent(0, 0.0))
         stream.push_frame(_pcm(0.3))
         await asyncio.wait_for(entered.wait(), 1)
-        stream.push_frame(_OverlapSpeechEndedSentinel(0.3))
-        event = await asyncio.wait_for(anext(stream), 0.5)
-        assert isinstance(event, interruption._VADFallback)
+        stream.push_frame(OverlapSpeechEndedEvent(0.3))
+        error = await asyncio.wait_for(errors.get(), 0.5)
+        assert not error.recoverable and errors.empty()
         assert cancelled.is_set()
         assert stream._inflight is None
         assert stream._out.empty()
@@ -1605,5 +1624,78 @@ async def test_gateway_failure_releases_waiting_end_of_turn(restore_resolver) ->
         activity._rt_session.clear_audio.assert_not_called()
         activity._rt_session.commit_audio.assert_called_once_with()
         activity._generate_reply.assert_called_once()
+    finally:
+        await recognition._aclose()
+
+
+@pytest.mark.asyncio
+async def test_native_interruption_mode_and_stream_lifecycle(restore_resolver):
+    detector = duplexjev_detectors.InterruptionDetector()
+    assert isinstance(detector, inference.InterruptionDetector)
+    session = AgentSession(turn_handling={"interruption": {"mode": detector}})
+    activity = _Activity(_session=session)
+    resolve = AgentActivity._resolve_interruption_detection
+    assert resolve is interruption._original_resolver
+    assert resolve(activity) is detector
+    assert resolve(_Activity(_session=session, vad=None)) is None
+    assert resolve(_Activity(_session=session, _turn_detection="realtime_llm")) is None
+    agent = Agent(instructions="test", turn_handling={"interruption": {"mode": "vad"}})
+    assert resolve(_Activity(_session=session, _agent=agent)) is None
+    detector.classify = AsyncMock(return_value=(0.1, "no", 5.0))
+    stream = detector.stream()
+    assert isinstance(stream, inference.InterruptionStream)
+    try:
+        stream.push_frame(AgentSpeechStartedEvent())
+        stream.push_frame(OverlapSpeechStartedEvent(0, time.time() - 0.3))
+        stream.push_frame(_pcm(0.3))
+        stream.flush()
+        stream.end_input()
+        assert not (await asyncio.wait_for(anext(stream), 1)).is_interruption
+        with pytest.raises(StopAsyncIteration):
+            await asyncio.wait_for(anext(stream), 1)
+        with pytest.raises(RuntimeError):
+            stream.push_frame(_pcm(0.1))
+        detector.classify.assert_awaited_once()
+    finally:
+        await stream.aclose()
+
+    duplexjev_detectors.install(duplexjev_detectors.InterruptionDetector())
+    assert AgentActivity._resolve_interruption_detection(activity) is detector
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fail", [False, True])
+async def test_native_realtime_overlap(restore_resolver, fail):
+    activity, recognition, detector = _realtime_activity(native=True, preserve=False)
+    assert activity._interruption_detector is detector
+    assert (
+        AgentActivity._resolve_interruption_detection is interruption._original_resolver
+    )
+    # Mirror the subscription installed by AgentActivity.start().
+    detector.on("error", activity._on_error)
+    heard = asyncio.Queue()
+    activity._session.on("overlapping_speech", heard.put_nowait)
+    detector.classify = AsyncMock(
+        side_effect=asyncio.TimeoutError if fail else None,
+        return_value=(0.02, "no", None),
+    )
+    try:
+        await _start_overlap(activity, recognition)
+        recognition._push_audio(_pcm(0.2))
+        await recognition._on_vad_event(_vad_event(vad.VADEventType.END_OF_SPEECH))
+        if fail:
+
+            async def wait_for_fallback():
+                while recognition._interruption_detection is not None:
+                    await asyncio.sleep(0.001)
+
+            await asyncio.wait_for(wait_for_fallback(), 1)
+            assert activity.interruption_by_audio_activity_enabled
+            assert heard.empty()
+        else:
+            event = await asyncio.wait_for(heard.get(), 1)
+            assert not event.is_interruption
+            assert recognition._interruption_detection is detector
+        detector.classify.assert_awaited_once()
     finally:
         await recognition._aclose()

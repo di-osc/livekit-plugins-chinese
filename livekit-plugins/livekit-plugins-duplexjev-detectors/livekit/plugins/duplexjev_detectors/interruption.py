@@ -1,10 +1,7 @@
 """DuplexJev barge-in as a LiveKit interruption detector.
 
-LiveKit 1.9 only accepts ``interruption.mode`` of ``"adaptive"`` or ``"vad"``.
-``install()`` replaces ``AgentActivity._resolve_interruption_detection`` so the
-session uses this detector. While the agent is speaking, overlapping user audio
-goes to ``/v1/decide`` with the ``barge_in`` question.
-
+Pass an instance as interruption.mode for native detection. The legacy install
+helper and optional audio preservation use additional session hooks.
 The detector shares the gateway and ``assistant_said`` with a ``TurnDetector``.
 """
 
@@ -23,15 +20,23 @@ import aiohttp
 import numpy as np
 
 from livekit import rtc
-from livekit.agents import AgentSession, InterruptionOptions, inference, llm, vad
-from livekit.agents.inference.interruption import (
-    OverlappingSpeechEvent,
-    _AgentSpeechEndedSentinel,
-    _AgentSpeechStartedSentinel,
-    _FlushSentinel,
-    _OverlapSpeechEndedSentinel,
-    _OverlapSpeechStartedSentinel,
+from livekit.agents import (
+    APIConnectOptions,
+    AgentSession,
+    InterruptionOptions,
+    inference,
+    llm,
+    vad,
 )
+from livekit.agents.inference import (
+    OverlappingSpeechEvent,
+    AgentSpeechEndedEvent,
+    AgentSpeechStartedEvent,
+    InterruptionDataFrameType,
+    OverlapSpeechEndedEvent,
+    OverlapSpeechStartedEvent,
+)
+from livekit.agents.inference.interruption import DEFAULT_INTERRUPTION_CONN_OPTIONS
 from livekit.agents.voice.agent_activity import AgentActivity
 from livekit.agents.voice.audio_recognition import (
     AudioRecognition,
@@ -73,7 +78,7 @@ _PREFIX_S = 0.3
 _RING_S = 8.0
 
 
-class InterruptionDetector:
+class InterruptionDetector(inference.InterruptionDetector):
     """Decide a real barge-in with DuplexJev's ``barge_in`` question.
 
     ``stream()`` speaks LiveKit's interruption protocol: ``push_frame``, async
@@ -88,12 +93,14 @@ class InterruptionDetector:
 
     def __init__(
         self,
-        turn_detector: TurnDetector,
+        turn_detector: TurnDetector | None = None,
         *,
         threshold: float = 0.5,
         question_text: str | None = None,
         lang: str = "en",
     ) -> None:
+        super().__init__()
+        turn_detector = turn_detector or TurnDetector()
         if not 0.0 <= threshold <= 1.0:
             raise ValueError("threshold must be between 0 and 1")
         self._turn = turn_detector
@@ -117,7 +124,10 @@ class InterruptionDetector:
     def provider(self) -> str:
         return "duplexjev"
 
-    def stream(self, **_kwargs: Any) -> InterruptionStream:
+    def stream(
+        self, *, conn_options: APIConnectOptions = DEFAULT_INTERRUPTION_CONN_OPTIONS
+    ) -> InterruptionStream:
+        """Use the shared turn detector's prediction deadline for each HTTP request."""
         return InterruptionStream(self)
 
     async def classify(
@@ -185,8 +195,9 @@ class InterruptionStream:
         self._stream_id = uuid4().hex
         self._pending_overlap = pending_overlap
         self._pending: _PendingOverlap | None = None
-        self._in: asyncio.Queue[Any] = asyncio.Queue()
+        self._in: asyncio.Queue[InterruptionDataFrameType | None] = asyncio.Queue()
         self._out: asyncio.Queue[OverlappingSpeechEvent | None] = asyncio.Queue()
+        self._input_ended = False
         self._closed = False
         self._task = asyncio.create_task(self._run(), name="duplexjev_barge_in")
 
@@ -226,14 +237,26 @@ class InterruptionStream:
             extra["user_said"] = self._user_said
         return extra
 
-    def push_frame(self, frame: Any) -> None:
-        if not self._closed:
-            self._in.put_nowait(frame)
+    def push_frame(self, frame: InterruptionDataFrameType) -> None:
+        if self._input_ended or self._closed:
+            raise RuntimeError("interruption stream input has ended")
+        self._in.put_nowait(frame)
+
+    def flush(self) -> None:
+        self.push_frame(OverlapSpeechEndedEvent(ended_at=time.time()))
+
+    def end_input(self) -> None:
+        if not self._input_ended and not self._closed:
+            self.flush()
+            self._input_ended = True
+            self._in.put_nowait(None)
 
     def __aiter__(self) -> InterruptionStream:
         return self
 
     async def __anext__(self) -> OverlappingSpeechEvent:
+        if self._task.done() and self._out.empty():
+            raise StopAsyncIteration
         event = await self._out.get()
         if event is None:
             raise StopAsyncIteration
@@ -244,6 +267,7 @@ class InterruptionStream:
             return
         self._closed = True
         self._gen += 1
+        request = self._inflight
         self._cancel_request("stream_closed")
         if self._overlap and not self._emitted:
             self._log_decision("undecided", "stream_closed")
@@ -253,6 +277,8 @@ class InterruptionStream:
             await self._task
         except asyncio.CancelledError:
             pass
+        if request is not None:
+            await asyncio.gather(request, return_exceptions=True)
         if self._pending is not None:
             self._pending.finish()
         self._out.put_nowait(None)
@@ -261,26 +287,27 @@ class InterruptionStream:
         while True:
             frame = await self._in.get()
             if frame is None:
-                break
+                while self._inflight is not None:
+                    await self._inflight
+                self._out.put_nowait(None)
+                return
             self._handle(frame)
 
-    def _handle(self, frame: Any) -> None:
-        if isinstance(frame, _AgentSpeechStartedSentinel):
+    def _handle(self, frame: InterruptionDataFrameType) -> None:
+        if isinstance(frame, AgentSpeechStartedEvent):
             self._agent = True
             return
-        if isinstance(frame, _AgentSpeechEndedSentinel):
+        if isinstance(frame, AgentSpeechEndedEvent):
             self._agent = False
             if self._overlap and not self._emitted:
                 self._on_overlap_end(
-                    _OverlapSpeechEndedSentinel(ended_at=time.time(), agent_ended=True)
+                    OverlapSpeechEndedEvent(ended_at=time.time(), agent_ended=True)
                 )
             return
-        if isinstance(frame, _FlushSentinel):
-            return
-        if isinstance(frame, _OverlapSpeechStartedSentinel):
+        if isinstance(frame, OverlapSpeechStartedEvent):
             self._on_overlap_start(frame)
             return
-        if isinstance(frame, _OverlapSpeechEndedSentinel):
+        if isinstance(frame, OverlapSpeechEndedEvent):
             self._on_overlap_end(frame)
             return
         if isinstance(frame, rtc.AudioFrame):
@@ -288,7 +315,7 @@ class InterruptionStream:
             if self._agent and self._overlap:
                 self._maybe_request()
 
-    def _on_overlap_start(self, frame: _OverlapSpeechStartedSentinel) -> None:
+    def _on_overlap_start(self, frame: OverlapSpeechStartedEvent) -> None:
         self._gen += 1
         self._cancel_request("superseded")
         if self._overlap and not self._emitted:
@@ -299,20 +326,22 @@ class InterruptionStream:
         self._requests = 0
         self._negative = None
         self._overlap_end = None
-        self._started_at = frame._started_at
+        self._started_at = frame.started_at
         if self._pending_overlap is not None:
-            self._pending = self._pending_overlap(frame._started_at)
+            self._pending = self._pending_overlap(frame.started_at)
         self._agent_said = self._detector._turn.assistant_said
         self._user_said = snippet(self._detector._turn.last_user_transcript)
-        back = int(max(0.0, frame._speech_duration) * SAMPLE_RATE)
+        back = int(max(0.0, frame.speech_duration) * SAMPLE_RATE)
         self._overlap_mark = max(self._origin, self._origin + self._n - back)
         self._maybe_request()
 
-    def _on_overlap_end(self, frame: _OverlapSpeechEndedSentinel) -> None:
+    def _on_overlap_end(self, frame: OverlapSpeechEndedEvent) -> None:
         if self._emitted or not self._overlap:
             self._overlap = False
             return
-        if frame._agent_ended:
+        if self._end_pending and not frame.agent_ended:
+            return
+        if frame.agent_ended:
             # The user already stopped during playout. A real verdict on that
             # segment can still settle the pending EOU after playout ends.
             if self._pending is not None and self._end_pending:
@@ -326,7 +355,7 @@ class InterruptionStream:
             # The VAD backdates its end past the trailing silence. Freeze this
             # boundary so subsequent frames cannot turn a short "no" into a long turn.
             spoken_samples = round(
-                max(0.0, frame._ended_at - self._started_at) * SAMPLE_RATE
+                max(0.0, frame.ended_at - self._started_at) * SAMPLE_RATE
             )
             self._overlap_end = self._overlap_mark + min(
                 spoken_samples, self._overlap_samples()
@@ -537,6 +566,16 @@ class InterruptionStream:
         self._end_pending = False
         now = time.time()
         delay = 0.0 if self._started_at is None else max(0.0, now - self._started_at)
+        if fallback and self._pending_overlap is None:
+            self._detector.emit(
+                "error",
+                inference.InterruptionDetectionError(
+                    label=self._detector.label,
+                    error=RuntimeError(reason),
+                    recoverable=False,
+                ),
+            )
+            return
         event_type = _VADFallback if fallback else OverlappingSpeechEvent
         self._out.put_nowait(
             event_type(
@@ -832,8 +871,8 @@ def _bind_session(
 
 def _install_hooks(preserve_backchannel_audio: bool) -> None:
     AgentActivity._resolve_interruption_detection = _resolve_interruption_detection  # type: ignore[method-assign]
-    AgentActivity.on_overlap_speech = _on_overlap_speech  # type: ignore[method-assign]
     if preserve_backchannel_audio and _preservation_hooks_available:
+        AgentActivity.on_overlap_speech = _on_overlap_speech  # type: ignore[method-assign]
         AgentActivity.on_start_of_speech = _on_start_of_speech  # type: ignore[method-assign]
         AgentActivity.on_backchannel_confirmed = _on_backchannel_confirmed  # type: ignore[method-assign]
         AgentActivity.on_end_of_turn = _on_end_of_turn  # type: ignore[method-assign]
@@ -869,13 +908,12 @@ def _guarded_stream(rec: AudioRecognition | None) -> TurnDetectorStream | None:
 
 def _resolve_interruption_detection(
     self: AgentActivity,
-) -> (
-    InterruptionDetector
-    | _PreservingDetector
-    | inference.AdaptiveInterruptionDetector
-    | None
-):
+) -> _PreservingDetector | inference.InterruptionDetector | None:
     session = self._session
+    if isinstance(
+        self._agent.interruption_detection, inference.InterruptionDetector
+    ) or isinstance(session.interruption_detection, inference.InterruptionDetector):
+        return _original_resolver(self)
     if (
         session.interruption_detection == "vad"
         or self._agent.interruption_detection == "vad"

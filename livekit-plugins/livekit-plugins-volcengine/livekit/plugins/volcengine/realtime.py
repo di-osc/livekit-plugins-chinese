@@ -1462,6 +1462,16 @@ class RealtimeSession(llm.RealtimeSession):
     ) -> None:
         """Align the provider's audio history with the actual playout position."""
         if self._duplex and "audio" in modalities:
+            # Agents 1.9.5 also calls truncate on a fully played duplex reply
+            # when a user turn overlapped it. Only cut interrupted playout.
+            if self._playing_audio is not None:
+                speech, item = self._playing_audio
+                if (
+                    item.message_id == message_id
+                    and speech is not None
+                    and not speech.interrupted
+                ):
+                    return
             self._duplex.truncate(message_id, audio_end_ms)
 
     async def aclose(self) -> None:

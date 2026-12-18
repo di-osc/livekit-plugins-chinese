@@ -1,15 +1,12 @@
 """DuplexJev turn detection and interruption detection for LiveKit Agents.
 
-from livekit.agents import AgentSession
-from livekit.plugins import duplexjev_detectors, silero
+from livekit.plugins import duplexjev_detectors
 
-session = AgentSession(
-    vad=silero.VAD.load(min_silence_duration=0.25),
-    turn_handling={
-        "turn_detection": duplexjev_detectors.TurnDetector(api_url="http://localhost:8420"),
-        "interruption": duplexjev_detectors.interruption_options(),
-    },
-)
+turn = duplexjev_detectors.TurnDetector()
+turn_handling = {
+    "turn_detection": turn,
+    "interruption": {"mode": duplexjev_detectors.InterruptionDetector(turn)},
+}
 """
 
 from livekit.agents import Plugin
