@@ -2,6 +2,7 @@ import asyncio
 import json
 import os
 import time
+from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Optional
 
@@ -13,10 +14,10 @@ from livekit.agents import (
     tts,
     utils,
 )
+from livekit.agents.voice.io import TimedString
 from osc_data.text_stream import TextStreamSentencizer
 
 from .log import logger
-
 
 STREAM_EOS = "EOS"
 
@@ -37,6 +38,7 @@ class TTSOptions:
     sample_rate: int
     # 音调，取值范围：0.5~2。
     pitch: float = 1.0
+    enable_timestamps: bool = False
 
     def get_ws_url(self) -> str:
         return "wss://dashscope.aliyuncs.com/api-ws/v1/inference"
@@ -71,6 +73,8 @@ class TTSOptions:
                 "input": {},
             },
         }
+        if self.enable_timestamps:
+            params["payload"]["parameters"]["word_timestamp_enabled"] = True
         return params
 
     def get_continue_task_params(self, text: str, task_id: str) -> dict:
@@ -114,11 +118,14 @@ class TTS(tts.TTS):
         volume: int = 100,
         rate: float = 1.0,
         pitch: float = 1.0,
+        enable_timestamps: bool = False,
         http_session: aiohttp.ClientSession | None = None,
         max_session_duration: float = 600,
     ) -> None:
         super().__init__(
-            capabilities=tts.TTSCapabilities(streaming=True),
+            capabilities=tts.TTSCapabilities(
+                streaming=True, aligned_transcript=enable_timestamps
+            ),
             sample_rate=sample_rate,
             num_channels=1,
         )
@@ -135,6 +142,7 @@ class TTS(tts.TTS):
             sample_rate=sample_rate,
             rate=rate,
             pitch=pitch,
+            enable_timestamps=enable_timestamps,
         )
         self._pool = utils.ConnectionPool[aiohttp.ClientWebSocketResponse](
             connect_cb=self._connect_ws,
@@ -231,6 +239,7 @@ class SynthesizeStream(tts.SynthesizeStream):
             await ws.send_json(self._opts.get_finish_task_params(task_id=task_id))
 
         async def _recv_task(ws: aiohttp.ClientWebSocketResponse):
+            seen = set()
             is_first_response = True
             start_time = time.perf_counter()
             while True:
@@ -259,6 +268,20 @@ class SynthesizeStream(tts.SynthesizeStream):
                     event = header.get("event")
                     if event == "task-started":
                         started.set()
+                    elif event == "result-generated" and self._opts.enable_timestamps:
+                        output = (msg_json.get("payload") or {}).get("output") or {}
+                        sentence = output.get("sentence") or {}
+                        # 同一句的中间结果和结束事件可能包含相同的字。
+                        for token in _timestamps(sentence.get("words")):
+                            key = (
+                                sentence.get("index"),
+                                token.start_time,
+                                token.end_time,
+                                str(token),
+                            )
+                            if key not in seen:
+                                emitter.push_timed_transcript(token)
+                                seen.add(key)
                     elif event == "task-finished":
                         break
                     elif event == "task-failed":
@@ -280,3 +303,21 @@ class SynthesizeStream(tts.SynthesizeStream):
                 await utils.aio.gracefully_cancel(*tasks)
             emitter.end_segment()
             logger.info("tts end")
+
+
+def _timestamps(words: object) -> Iterator[TimedString]:
+    if not isinstance(words, list):
+        return
+    for word in words:
+        if not isinstance(word, dict):
+            continue
+        text = word.get("text")
+        start, end = word.get("begin_time"), word.get("end_time")
+        if (
+            isinstance(text, str)
+            and text
+            and type(start) is int
+            and type(end) is int
+            and 0 <= start <= end
+        ):
+            yield TimedString(text, start_time=start / 1000, end_time=end / 1000)

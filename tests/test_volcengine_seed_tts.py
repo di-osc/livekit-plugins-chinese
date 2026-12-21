@@ -92,3 +92,56 @@ async def test_seed_tts_provider_error_closes_without_replaying_text():
         assert ws.closed and http.ws_connect.await_count == 1
     finally:
         await tts.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_seed_late_alignment_after_flush(enabled):
+    from livekit.agents.types import USERDATA_TIMED_TRANSCRIPT
+
+    class LateSocket(Socket):
+        async def send_json(self, event):
+            if event["event"] == "close":
+                self.sent.append(event)
+                self.replies.put_nowait(
+                    {"event": "audio", "audio": base64.b64encode(bytes(9600)).decode()}
+                )
+                self.replies.put_nowait(
+                    {"event": "final", "reason": "TTS_STREAM_FINAL_REASON_FLUSHED"}
+                )
+                self.replies.put_nowait(
+                    {
+                        "event": "alignment",
+                        "words": [
+                            None,
+                            {},
+                            {"word": "坏", "startTime": 0.1, "endTime": 0.05},
+                            {"word": "你好", "startTime": 0.01, "endTime": 0.18},
+                        ],
+                    }
+                )
+                self.replies.put_nowait(
+                    {"event": "final", "reason": "TTS_STREAM_FINAL_REASON_CLOSED"}
+                )
+            else:
+                await super().send_json(event)
+
+    ws = LateSocket()
+    http = SimpleNamespace(ws_connect=AsyncMock(return_value=ws))
+    plugin = SeedTTS(api_key="test", http_session=http, enable_timestamps=enabled)
+    try:
+        async with plugin.stream() as stream:
+            stream.push_text("你好")
+            stream.end_input()
+            frames = [ev.frame async for ev in stream]
+        assert plugin.capabilities.aligned_transcript is enabled
+        assert ws.sent[0].get("enable_subtitle") is (True if enabled else None)
+        actual = [
+            (str(t), t.start_time, t.end_time)
+            for f in frames
+            for t in f.userdata.get(USERDATA_TIMED_TRANSCRIPT, [])
+        ]
+        assert actual == ([("你好", 0.01, 0.18)] if enabled else [])
+        assert sum(f.data.nbytes for f in frames) >= 9600
+    finally:
+        await plugin.aclose()

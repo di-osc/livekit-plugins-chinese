@@ -132,3 +132,42 @@ async def test_stream_raises_on_task_failed(monkeypatch: pytest.MonkeyPatch) -> 
             pass
 
     await stream.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_qwen_timestamps_on_pcm_frames(monkeypatch, enabled):
+    from livekit.agents.types import USERDATA_TIMED_TRANSCRIPT
+
+    plugin = TTS(
+        api_key="test", model="qwen-audio-3.1-tts-plus", enable_timestamps=enabled
+    )
+    ws = _FakeWS()
+    _install_fake_ws(plugin, ws, monkeypatch)
+    words = [
+        {"text": "哈", "begin_time": 0, "end_time": 80},
+        {"text": "哈", "begin_time": 80, "end_time": 160},
+    ]
+    for batch in (None, words[:1], [None, {}, *words]):
+        ws._incoming.put_nowait(
+            _text_message(
+                {
+                    "header": {"event": "result-generated"},
+                    "payload": {"output": {"sentence": {"index": 0, "words": batch}}},
+                }
+            )
+        )
+    async with plugin.stream() as stream:
+        stream.push_text("哈哈")
+        stream.end_input()
+        frames = [ev.frame async for ev in stream]
+    assert plugin.capabilities.aligned_transcript is enabled
+    params = ws.sent[0]["payload"]["parameters"]
+    assert params.get("word_timestamp_enabled") is (True if enabled else None)
+    actual = [
+        (str(t), t.start_time, t.end_time)
+        for f in frames
+        for t in f.userdata.get(USERDATA_TIMED_TRANSCRIPT, [])
+    ]
+    assert actual == ([("哈", 0, 0.08), ("哈", 0.08, 0.16)] if enabled else [])
+    assert sum(f.data.nbytes for f in frames) >= len(_PCM_CHUNK)

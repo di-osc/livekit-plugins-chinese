@@ -52,3 +52,5 @@ SeedDuplex 语音输出默认使用 LiveKit 回报的播放进度截断被打断
 双向流式合成使用 `SeedTTS(api_key=..., voice=...)`，默认音色为开朗弟弟。可将 `prepare_reply` 注册到会话的 `speech_created` 事件，生成回复时提前连接。
 
 SeedDuplex 会话通过 `uplink_backlog` 和 `audio_sent_at(position)` 提供排队时长与单调时钟写入时间。已有外部检测器时，用 `mark_voice_start()` 记录起音时正在播放的回复，再用 `confirm_voice_interruption()` 确认打断。设置 `retrieve_truncated_text = True` 后，插件收到截断确认才查询该条回复，并通过 `volcengine_truncated_text` 事件发送本地消息 ID 和已播文本。
+
+使用支持字幕的语种时，可设置 `SeedTTS(..., enable_timestamps=True)`。插件在初始化时发送 `enable_subtitle`，接收 [SeedTTS 3.0 的 alignment](https://docs.volcengine.com/docs/doubao-voice/seed-tts-3-0-websocket?lang=zh) 事件。字幕可能晚于对应音频到达，插件不会为等待字幕而缓存音频。该选项默认关闭。启用后通过 LiveKit 的 `TimedString` 输出合成时间戳，可配合 `AgentSession(use_tts_aligned_transcript=True)` 使用。时间戳对应合成音频，实际播放位置仍需由播放端确认。

@@ -2,7 +2,9 @@
 
 import asyncio
 import base64
+import math
 import uuid
+from collections.abc import Iterator
 from time import monotonic
 
 import aiohttp
@@ -18,6 +20,7 @@ from livekit.agents import (
     utils,
 )
 from livekit.agents.voice.events import SpeechCreatedEvent
+from livekit.agents.voice.io import TimedString
 
 _VOICE = "multi_male_kailangdidi_v3_uranus_bigtts"
 _EARLY_FLUSH_AFTER_S = 0.25
@@ -49,10 +52,13 @@ class SeedTTS(tts.TTS):
         *,
         api_key: str,
         voice: str = _VOICE,
+        enable_timestamps: bool = False,
         http_session: aiohttp.ClientSession | None = None,
     ) -> None:
         super().__init__(
-            capabilities=tts.TTSCapabilities(streaming=True),
+            capabilities=tts.TTSCapabilities(
+                streaming=True, aligned_transcript=enable_timestamps
+            ),
             sample_rate=24000,
             num_channels=1,
         )
@@ -96,6 +102,11 @@ class SeedTTS(tts.TTS):
                     {
                         "event": "init",
                         "model_id": self.model,
+                        **(
+                            {"enable_subtitle": True}
+                            if self.capabilities.aligned_transcript
+                            else {}
+                        ),
                         "output_format": {
                             "format": "pcm",
                             "sample_rate": self.sample_rate,
@@ -209,7 +220,33 @@ class _Stream(tts.SynthesizeStream):
                 self._can_flush_early = False
                 emitter.push(base64.b64decode(data["audio"], validate=True))
             elif (
+                data["event"] == "alignment"
+                and self._tts.capabilities.aligned_transcript
+            ):
+                # FLUSHED 后仍可能收到上一批字幕，直到 CLOSED 才结束。
+                for token in _timestamps(data.get("words")):
+                    emitter.push_timed_transcript(token)
+            elif (
                 data["event"] == "final"
                 and data["reason"] == "TTS_STREAM_FINAL_REASON_CLOSED"
             ):
                 return
+
+
+def _timestamps(words: object) -> Iterator[TimedString]:
+    if not isinstance(words, list):
+        return
+    for word in words:
+        if not isinstance(word, dict):
+            continue
+        text = word.get("word")
+        start, end = word.get("startTime"), word.get("endTime")
+        if (
+            isinstance(text, str)
+            and text
+            and type(start) in (int, float)
+            and type(end) in (int, float)
+            and 0 <= start <= end
+            and math.isfinite(end)
+        ):
+            yield TimedString(text, start_time=start, end_time=end)
